@@ -8,11 +8,16 @@
     python scripts/export_epic_cookies.py --browser ego --output epic-cookies.json
     python scripts/export_epic_cookies.py --browser auto --output epic-cookies.json
     python scripts/export_epic_cookies.py --profile-dir "C:\\path\\to\\User Data" --output epic-cookies.json
+    # 新版 Chrome / Edge 用 App-Bound（v20）加密，数据库解密不了时走 CDP 实时读取：
+    python scripts/export_epic_cookies.py --browser edge --cdp --output epic-cookies.json
+    python scripts/export_epic_cookies.py --browser edge --cdp --fresh-profile --output epic-cookies.json
 
 说明：
 - 只导出域名属于 epicgames.com / epicgames.dev 的 Cookie。
 - 依赖：Windows 自带 DPAPI（ctypes）；解密 v10/v11 Cookie 需要 pycryptodome（pip install pycryptodome）。
-- 导出前请关闭对应的浏览器窗口（释放 Cookies 数据库）；导出文件包含登录凭据，导入后请删除，不要提交到 git。
+- 数据库模式导出前请关闭对应的浏览器窗口（释放 Cookies 数据库）；CDP 模式（--cdp）通过调试端口实时读取，不需要解密数据库：
+  先关闭 Edge/Chrome 所有窗口后运行，会复用已登录配置；如果浏览器正开着，可加 --fresh-profile 用临时独立配置打开 Epic 登录页登录一次（最多等 --login-timeout 秒）。
+- 导出文件包含登录凭据，导入后请删除，不要提交到 git。
 - 脚本不会把 Cookie 值打印到终端。
 """
 
@@ -22,10 +27,14 @@ import ctypes
 import json
 import os
 import shutil
+import socket
 import sqlite3
+import struct
+import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from ctypes import wintypes
 from datetime import datetime, timezone
 
@@ -290,6 +299,322 @@ def collect_candidates(args):
     return out
 
 
+
+def cdp_cookies_to_items(raw_cookies, now=None):
+    """把 CDP Storage.getCookies 返回的 Cookie 转为导入格式（只保留 epicgames 域名、跳过过期）。"""
+    now = time.time() if now is None else now
+    cookies, skipped_expired = [], 0
+    for c in raw_cookies:
+        domain = (c.get("domain") or "").strip()
+        if not host_matches_epic(domain):
+            continue
+        value = c.get("value") or ""
+        if not value:
+            continue
+        expires = c.get("expires", -1)
+        try:
+            expires_f = float(expires)
+        except (TypeError, ValueError):
+            expires_f = -1
+        item_expires = 0
+        if expires_f > 0:
+            if expires_f < now - 60:
+                skipped_expired += 1
+                continue
+            item_expires = int(expires_f)
+        item = {
+            "name": c.get("name") or "",
+            "value": value,
+            "domain": domain,
+            "path": c.get("path") or "/",
+            "secure": bool(c.get("secure")),
+            "httpOnly": bool(c.get("httpOnly")),
+        }
+        if item_expires:
+            item["expires"] = item_expires
+        ss = c.get("sameSite") or ""
+        if ss in ("None", "Lax", "Strict"):
+            item["sameSite"] = ss
+            if ss == "None":
+                item["secure"] = True
+        cookies.append(item)
+    return cookies, {"expired": skipped_expired, "failed": 0}
+
+
+class CdpWebSocket:
+    """极简 CDP WebSocket 客户端（纯 Python，仅连本机 ws://127.0.0.1）。"""
+
+    def __init__(self, url, timeout=15):
+        if not url.startswith("ws://"):
+            raise RuntimeError(f"不支持的 CDP WebSocket 地址：{url}")
+        hostport, path = url[5:].split("/", 1)
+        path = "/" + path
+        host, port = hostport.rsplit(":", 1)
+        self.sock = socket.create_connection((host, int(port)), timeout=timeout)
+        self.sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\nHost: {hostport}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("CDP WebSocket 握手失败：连接被关闭")
+            buf += chunk
+        head, self.buf = buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise RuntimeError("CDP WebSocket 握手被拒绝：" + head[:120].decode("latin1", "replace"))
+        self.msg_id = 0
+
+    def _recv_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise RuntimeError("CDP 连接已关闭")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _send_frame(self, opcode, payload=b""):
+        header = bytearray([0x80 | opcode])
+        mask = os.urandom(4)
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack("!H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack("!Q", n)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def _recv_message(self):
+        data = b""
+        while True:
+            b0, b1 = self._recv_exact(2)
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack("!H", self._recv_exact(2))[0]
+            elif n == 127:
+                n = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if masked else None
+            payload = self._recv_exact(n)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x9:  # ping -> pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0x8:
+                raise RuntimeError("CDP 连接已关闭")
+            if opcode == 0xA:
+                continue
+            data += payload
+            if fin:
+                return data
+
+    def call(self, method, params=None):
+        self.msg_id += 1
+        mid = self.msg_id
+        msg = {"id": mid, "method": method}
+        if params:
+            msg["params"] = params
+        self._send_frame(0x1, json.dumps(msg).encode("utf-8"))
+        while True:
+            reply = json.loads(self._recv_message().decode("utf-8"))
+            if reply.get("id") == mid:
+                if "error" in reply:
+                    raise RuntimeError(f"CDP {method} 失败：{reply['error']}")
+                return reply.get("result") or {}
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def find_browser_exe(kind):
+    """定位 Edge / Chrome 可执行文件。"""
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA", "")
+    table = {
+        "edge": [
+            os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(local, "Microsoft", "Edge", "Application", "msedge.exe"),
+        ],
+        "chrome": [
+            os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+        ],
+    }
+    for p in table.get(kind, []):
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def cdp_debug_port_open(port):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.5) as resp:
+            return json.load(resp)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def cdp_get_all_cookies(port):
+    """连接浏览器级 CDP WebSocket，返回 (Storage.getCookies 的 cookies, ws)。"""
+    info = cdp_debug_port_open(port)
+    if not info:
+        raise RuntimeError(f"CDP 调试端口 {port} 不可用")
+    ws_url = info.get("webSocketDebuggerUrl")
+    if not ws_url:
+        raise RuntimeError("浏览器没有返回 browser WebSocket 调试地址")
+    ws = CdpWebSocket(ws_url)
+    try:
+        res = ws.call("Storage.getCookies")
+    except Exception:
+        ws.close()
+        raise
+    return res.get("cookies") or [], ws
+
+
+def cdp_export(args):
+    """CDP 模式：从 Edge/Chrome 调试端口实时读取 Epic Cookie，绕过 App-Bound（v20）加密。"""
+    kind = args.browser
+    if kind == "auto":
+        kind = "edge" if find_browser_exe("edge") else "chrome"
+    if kind not in ("edge", "chrome"):
+        raise RuntimeError("--cdp 目前只支持 edge / chrome（或 auto）")
+    exe = find_browser_exe(kind)
+    if not exe:
+        raise RuntimeError(f"没有找到 {kind} 的可执行文件，请确认已安装")
+
+    tmp_profile = ""
+    proc = None
+    ws = None
+    try:
+        if args.fresh_profile:
+            tmp_profile = tempfile.mkdtemp(prefix=f"epic-export-{kind}-")
+            user_data = tmp_profile
+            url = "https://www.epicgames.com/id/login"
+        else:
+            # 复用已登录配置：要求浏览器当前没有运行
+            user_data = os.path.abspath(args.profile_dir) if args.profile_dir else (
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Edge", "User Data")
+                if kind == "edge" else
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "User Data")
+            )
+            if not os.path.isdir(user_data):
+                raise RuntimeError(f"没有找到 {kind} 的 User Data 目录：{user_data}")
+            url = "about:blank"
+        cmd = [
+            exe,
+            f"--remote-debugging-port={args.cdp_port}",
+            f"--user-data-dir={user_data}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--remote-allow-origins=*",
+        ]
+        if not args.fresh_profile:
+            cmd.append("--profile-directory=Default")
+        cmd.append(url)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        info = None
+        deadline = time.time() + (8 if not args.fresh_profile else 25)
+        while time.time() < deadline:
+            info = cdp_debug_port_open(args.cdp_port)
+            if info:
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.4)
+        if not info:
+            if args.fresh_profile:
+                raise RuntimeError("启动独立浏览器窗口失败：调试端口没有就绪")
+            raise RuntimeError(
+                f"{kind} 正在运行或调试端口 {args.cdp_port} 被占用，无法复用已登录配置。\n"
+                f"请完全关闭所有 {kind} 窗口（包括后台进程）后重试；\n"
+                f"或者加 --fresh-profile：脚本会打开一个独立的 {kind} 临时窗口，你在里面登录 Epic 后自动导出（不影响现有窗口）。"
+            )
+
+        if args.fresh_profile:
+            print(f"已打开独立的 {kind} 临时窗口（不影响你现有的浏览器），请在窗口里登录 Epic 账号。")
+            print(f"等待登录成功，最多 {args.login_timeout} 秒…（登录完成后脚本会自动检测并导出）")
+            start = time.time()
+            last_count = -1
+            while time.time() - start < args.login_timeout:
+                raw, ws = cdp_get_all_cookies(args.cdp_port)
+                items, stats = cdp_cookies_to_items(raw)
+                has_critical = any(c["name"] in CRITICAL_NAMES and c["value"] for c in items)
+                if len(items) != last_count:
+                    last_count = len(items)
+                    print(f"  已检测到 {len(items)} 个 Epic Cookie（等待登录完成…）")
+                if has_critical:
+                    return items, stats, f"{kind}/fresh-profile"
+                ws.close()
+                ws = None
+                time.sleep(2)
+            raise RuntimeError(f"等待 {args.login_timeout} 秒仍未检测到已登录的 Epic Cookie，请确认已在打开的窗口里登录成功")
+
+        raw, ws = cdp_get_all_cookies(args.cdp_port)
+        items, stats = cdp_cookies_to_items(raw)
+        return items, stats, f"{kind}/Default(CDP)"
+    finally:
+        if ws is not None:
+            try:
+                ws.call("Browser.close")
+            except Exception:  # noqa: BLE001
+                pass
+            ws.close()
+        if proc is not None:
+            try:
+                proc.wait(timeout=8)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+        if tmp_profile:
+            for _ in range(10):
+                shutil.rmtree(tmp_profile, ignore_errors=True)
+                if not os.path.exists(tmp_profile):
+                    break
+                time.sleep(0.5)
+
+def write_output(output_path, cookies, stats, source):
+    payload = {
+        "version": 1,
+        "source": source,
+        "exported_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "cookies": cookies,
+    }
+    out_path = os.path.abspath(output_path)
+    out_dir = os.path.dirname(out_path) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    key_names = [c["name"] for c in cookies]
+    present = [n for n in CRITICAL_NAMES if n in key_names]
+    print(f"已导出 {len(cookies)} 个 Epic Cookie（来源 {source}，过期跳过 {stats['expired']}，解密失败 {stats['failed']}）")
+    print(f"关键登录 Cookie：{', '.join(present) if present else '未发现 EPIC_BEARER_TOKEN / EPIC_SESSION（可能登录未完成）'}")
+    print(f"输出文件：{out_path}")
+    print("注意：该文件包含 Epic 登录凭据，导入飞牛 epic-claimer 后请删除，不要发给他人或提交到 git。")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="导出 Ego / Edge / Chrome 中的 Epic Games 登录 Cookie（用于导入飞牛 epic-claimer）")
     ap.add_argument("--browser", choices=["auto", "ego", "ego-lite", "edge", "chrome", "chromium", "brave"], default="auto",
@@ -297,7 +622,18 @@ def main():
     ap.add_argument("--profile-dir", default="", help="手动指定浏览器 User Data 目录（或直接指定 Cookies 文件路径）")
     ap.add_argument("--output", default="epic-cookies.json", help="输出文件路径，默认 epic-cookies.json")
     ap.add_argument("--list", action="store_true", help="只列出找到的浏览器配置与 Epic Cookie 数量，不导出")
+    ap.add_argument("--cdp", action="store_true", help="走 CDP 调试端口实时读取 Cookie（支持 Edge/Chrome 新版 App-Bound v20 加密，不解密数据库）")
+    ap.add_argument("--fresh-profile", action="store_true", help="配合 --cdp：打开独立临时浏览器窗口重新登录 Epic（不影响正在运行的浏览器）")
+    ap.add_argument("--cdp-port", type=int, default=9333, help="--cdp 使用的本机调试端口，默认 9333")
+    ap.add_argument("--login-timeout", type=int, default=300, help="--cdp --fresh-profile 等待登录的秒数，默认 300")
     args = ap.parse_args()
+
+    if args.cdp:
+        cookies, stats, source = cdp_export(args)
+        if not cookies:
+            print("未找到有效 Epic Cookie：请确认该浏览器配置已登录 Epic（https://store.epicgames.com）。", file=sys.stderr)
+            return 1
+        return write_output(args.output, cookies, stats, source)
 
     cands = collect_candidates(args)
     if not cands:
@@ -335,24 +671,7 @@ def main():
         print("未找到有效 Epic Cookie：请先在 Ego / Chrome 中打开 https://store.epicgames.com 并登录成功。", file=sys.stderr)
         return 1
 
-    payload = {
-        "version": 1,
-        "source": f"{chosen['browser']}/{chosen['profile']}",
-        "exported_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-        "cookies": cookies,
-    }
-    out_path = os.path.abspath(args.output)
-    out_dir = os.path.dirname(out_path) or "."
-    os.makedirs(out_dir, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    key_names = [c["name"] for c in cookies]
-    present = [n for n in CRITICAL_NAMES if n in key_names]
-    print(f"已导出 {len(cookies)} 个 Epic Cookie（来源 {payload['source']}，过期跳过 {stats['expired']}，解密失败 {stats['failed']}）")
-    print(f"关键登录 Cookie：{', '.join(present) if present else '未发现 EPIC_BEARER_TOKEN / EPIC_SESSION（可能登录未完成）'}")
-    print(f"输出文件：{out_path}")
-    print("注意：该文件包含 Epic 登录凭据，导入飞牛 epic-claimer 后请删除，不要发给他人或提交到 git。")
-    return 0
+    return write_output(args.output, cookies, stats, f"{chosen['browser']}/{chosen['profile']}")
 
 
 if __name__ == "__main__":

@@ -234,6 +234,16 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
    # 或 --browser auto 自动选择含 Epic 登录 Cookie 的最新浏览器配置
    ```
 
+   如果本机 Edge / Chrome 是较新版本，Cookie 数据库使用 App-Bound（v20）加密且运行时锁库，数据库模式会报 `v20 不支持` 或 `被浏览器占用`。改用 CDP 模式实时读取，不需要解密数据库：
+
+   ```powershell
+   # 先完全关闭所有 Edge 窗口，再运行（会复用已登录的 Default 配置，读完后脚本自动关闭浏览器）
+   python scripts/export_epic_cookies.py --browser edge --cdp --output epic-cookies.json
+
+   # 不想关闭 Edge：打开一个独立临时 Edge 窗口重新登录 Epic，脚本检测到登录后自动导出并关闭窗口
+   python scripts/export_epic_cookies.py --browser edge --cdp --fresh-profile --output epic-cookies.json
+   ```
+
    脚本只导出 `epicgames.com` / `epicgames.dev` 域名的 Cookie，不会打印 Cookie 值；输出文件包含登录凭据，导入后请删除，不要提交到 git（`.gitignore` 已忽略 `epic-cookies*.json`）。
 3. 打开飞牛上的 epic-claimer 管理界面 → **设置 → Epic 登录态（从 Ego / Chrome 导入）** → 选择 `epic-cookies.json` → 点 **导入登录态**。后端会经 CDP 清理飞牛 Chrome 浏览器里旧的 epicgames Cookie、写入导入的 Cookie，并自动打开 Epic 账号页验证，约 10–45 秒返回是否 `已登录`。
 4. 验证成功后回「免费」页点「立即领取」，或在「通知 → 下载完整日志」里确认 `Epic 登录态: logged_in`。
