@@ -36,7 +36,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -818,6 +818,162 @@ def check_login(page, cfg, log):
     if "/id/login" in (snap.get("href") or ""):
         return "not_logged_in", "未登录（跳转到 Epic 登录页）"
     return "unknown", f"无法确认登录态（当前页面 {snap.get('href') or '未知'}）"
+
+
+# ---------------------------------------------------------------------------
+# Epic 登录态导入（从 Ego / Chrome 等本机浏览器导出 Cookie → 注入飞牛 Chrome 浏览器）
+# ---------------------------------------------------------------------------
+EPIC_COOKIE_DOMAINS = ("epicgames.com", "epicgames.dev")
+MAX_IMPORT_COOKIES = 500
+
+
+def _cookie_domain_allowed(domain, domains=None):
+    """只允许 Epic 相关域名，避免被当成通用 Cookie 注入器。"""
+    d = str(domain or "").strip().lower().lstrip(".")
+    if not d:
+        return False
+    for base in (domains or EPIC_COOKIE_DOMAINS):
+        b = str(base or "").strip().lower().lstrip(".")
+        if b and (d == b or d.endswith("." + b)):
+            return True
+    return False
+
+
+def normalize_import_cookies(items, domains=None):
+    """校验并整理浏览器导出的 Cookie；返回 (normalized, skipped)。
+
+    兼容 Chromium 扩展 / cookie 导出插件常见字段：name, value, domain, path, secure,
+    httpOnly, expires, sameSite。domain 以 '.' 开头表示域 Cookie，否则按 host-only 处理。
+    """
+    if not isinstance(items, list):
+        raise ValueError("cookies 必须是数组")
+    if len(items) > MAX_IMPORT_COOKIES:
+        raise ValueError(f"Cookie 数量过多（最多 {MAX_IMPORT_COOKIES} 个）")
+    out, skipped = [], 0
+    for raw in items:
+        if not isinstance(raw, dict):
+            skipped += 1
+            continue
+        name = str(raw.get("name") or "").strip()
+        value = raw.get("value")
+        domain = str(raw.get("domain") or "").strip().lower()
+        if not name or value is None or not _cookie_domain_allowed(domain, domains):
+            skipped += 1
+            continue
+        value = str(value)
+        if len(name) > 256 or len(value) > 16384:
+            skipped += 1
+            continue
+        path = str(raw.get("path") or "/")
+        if not path.startswith("/"):
+            path = "/" + path
+        norm = {
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": path,
+            "secure": bool(raw.get("secure", True)),
+            "httpOnly": bool(raw.get("httpOnly", False)),
+        }
+        exp = raw.get("expires")
+        try:
+            exp = float(exp) if exp not in (None, "", 0, "0") else 0.0
+        except (TypeError, ValueError):
+            exp = 0.0
+        if exp > 0:
+            norm["expires"] = exp
+        ss = str(raw.get("sameSite") or "").strip().lower()
+        if ss in ("strict", "lax", "none"):
+            norm["sameSite"] = {"strict": "Strict", "lax": "Lax", "none": "None"}[ss]
+            if norm["sameSite"] == "None":
+                norm["secure"] = True
+        out.append(norm)
+    return out, skipped
+
+
+def _cookie_cdp_params(c):
+    p = {
+        "name": c["name"],
+        "value": c["value"],
+        "path": c["path"],
+        "secure": bool(c.get("secure", True)),
+        "httpOnly": bool(c.get("httpOnly", False)),
+    }
+    if c["domain"].startswith("."):
+        p["domain"] = c["domain"]
+    else:
+        # host-only Cookie：用 url 指定 host，避免被扩成域 Cookie
+        p["url"] = "https://" + c["domain"] + c["path"]
+    if c.get("expires"):
+        p["expires"] = float(c["expires"])
+    if c.get("sameSite"):
+        p["sameSite"] = c["sameSite"]
+    return p
+
+
+def import_cookies(cfg, log, cookies, verify=True, domains=None):
+    """把导出的 Epic Cookie 注入飞牛「Chrome 浏览器」（经 CDP 写入浏览器本身，不落盘）。
+
+    先清理浏览器里旧的 epicgames 域名 Cookie，再逐个写入导入的 Cookie；verify=True 时
+    打开 Epic 账号页确认登录态。返回 {imported, cleared, failed, skipped, login_state?, detail?}。
+    本函数只记录数量与登录态，绝不打印 Cookie 值。
+    """
+    norm, skipped = normalize_import_cookies(cookies, domains)
+    if not norm:
+        raise ValueError("没有可导入的 Epic Cookie（请确认已在 Ego / Chrome 登录 epicgames.com 后再导出）")
+    configure_cdp(cfg)
+    cdp_version()  # 提前探测 CDP，不可达时抛出明确异常
+    log(f"开始导入 Epic 登录态：接收 {len(norm)} 个 Cookie（仅写入飞牛 Chrome 浏览器，不保存到磁盘）")
+    tab = cdp_new_tab("about:blank")
+    page = Page(tab, log)
+    imported = failed = cleared = 0
+    try:
+        page.cdp.call("Network.enable", timeout=10)
+        urls = [
+            "https://www.epicgames.com/",
+            "https://store.epicgames.com/",
+            "https://launcher.epicgames.com/",
+            "https://www.epicgames.com/id/login",
+        ]
+        try:
+            existing = (page.cdp.call("Network.getCookies", {"urls": urls}, timeout=10) or {}).get("cookies") or []
+        except Exception:  # noqa: BLE001
+            existing = []
+        for c in existing:
+            if not _cookie_domain_allowed(c.get("domain"), domains):
+                continue
+            try:
+                page.cdp.call("Network.deleteCookies", {
+                    "name": c.get("name"),
+                    "domain": c.get("domain"),
+                    "path": c.get("path") or "/",
+                }, timeout=10)
+                cleared += 1
+            except Exception:  # noqa: BLE001
+                pass
+        for c in norm:
+            try:
+                r = page.cdp.call("Network.setCookie", _cookie_cdp_params(c), timeout=10)
+                if isinstance(r, dict) and r.get("success") is False:
+                    failed += 1
+                else:
+                    imported += 1
+            except Exception:  # noqa: BLE001
+                failed += 1
+        result = {"imported": imported, "cleared": cleared, "failed": failed, "skipped": skipped, "total": len(norm)}
+        if imported == 0:
+            raise RuntimeError("写入浏览器 Cookie 失败（CDP 拒绝或 Chrome 版本不兼容）")
+        if verify:
+            login_state, login_detail = check_login(page, cfg, log)
+            result["login_state"] = login_state
+            result["detail"] = login_detail
+            log(f"登录态导入完成：写入 {imported} 个，清理旧 Cookie {cleared} 个，失败 {failed} 个，登录态 {login_state}（{login_detail}）")
+        else:
+            log(f"Cookie 写入完成：写入 {imported} 个，清理旧 Cookie {cleared} 个，失败 {failed} 个")
+        return result
+    finally:
+        page.close()
+        cdp_close_tab(tab.get("id"), log)
 
 
 # ---------------------------------------------------------------------------

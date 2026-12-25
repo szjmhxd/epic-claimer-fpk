@@ -7,8 +7,8 @@ epic-claimer 内嵌 Web 管理界面服务（纯 Python 标准库 http.server）
 - 通过飞牛统一网关访问：默认只监听 unix socket（${TRIM_APPDEST}/app.sock、${TRIM_PKGVAR}/app.sock，可用
   WEB_SOCKETS 覆盖），不占用任何 TCP 端口，登录态由飞牛统一校验，应用自身不需要访问令牌；支持反向代理前缀
   /app/epic-claimer。仅 WEB_TCP=1（或 `--web` 本地预览）时才额外监听 TCP，用于开发调试。
-- 只提供只读状态接口 + 3 个受限写接口：立即领取（排队给守护进程）、发送测试通知（写一条记录）、保存设置
-  （只允许白名单键写回 epic-claimer.env）。
+- 只提供只读状态接口 + 受限写接口：立即领取（排队给守护进程）、发送测试通知（写一条记录）、保存设置
+  （只允许白名单键写回 epic-claimer.env）、导入 Epic 登录态（Cookie 只经 CDP 写入飞牛 Chrome 浏览器，不落盘）。
 """
 
 import atexit
@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_WEB_PORT = 39393
-MAX_BODY_BYTES = 64 * 1024
+MAX_BODY_BYTES = 256 * 1024
 PREFIXES = ("/app/epic-claimer",)
 STATIC_TYPES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -189,6 +189,7 @@ class WebContext:
         self.runner = runner
         self.state_path = os.path.join(cfg.data_dir, "state.json")
         self.lock = threading.Lock()
+        self.import_lock = threading.Lock()
         self.live_cache = {"ts": 0.0, "current": [], "upcoming": [], "error": "", "ok": False}
 
     # ---- 数据读取 ----
@@ -606,6 +607,50 @@ class WebContext:
             "message": "心跳已发送，可到 Webhook Hub「消息」里确认" if ok else "心跳发送失败：请检查统一渠道 URL 与 Webhook Hub 状态",
         }
 
+    def api_session_import(self, payload):
+        """导入从 Ego / Chrome 等浏览器导出的 Epic 登录 Cookie（只经 CDP 写入飞牛 Chrome 浏览器，不落盘）。"""
+        if self.runner is not None and self.runner.status() != "idle":
+            return 409, {"ok": False, "message": "领取任务正在运行，请等它结束后再导入 Epic 登录态"}
+        cookies = (payload or {}).get("cookies")
+        if not isinstance(cookies, list) or not cookies:
+            return 400, {"ok": False, "message": "请求里没有 Cookie：请用导出的 epic-cookies.json 文件导入"}
+        if not self.import_lock.acquire(blocking=False):
+            return 409, {"ok": False, "message": "已有一次登录态导入正在进行，请稍候"}
+        try:
+            try:
+                res = self.epic.import_cookies(self.cfg, self.log, cookies)
+            except ValueError as exc:
+                return 400, {"ok": False, "message": str(exc)}
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"导入 Epic 登录态失败：{exc}", "ERROR")
+                return 502, {"ok": False, "message": f"导入失败：{exc}"}
+            ok = res.get("login_state") == "logged_in"
+            if ok:
+                try:
+                    state = self.load_state()
+                    self.epic.clear_alert_cooldowns(state)
+                    state.save()
+                except Exception:  # noqa: BLE001
+                    pass
+                message = f"登录态导入成功：已向飞牛 Chrome 浏览器写入 {res.get('imported', 0)} 个 Cookie，验证已登录 Epic"
+            elif res.get("login_state") == "security_check":
+                message = "Cookie 已写入，但 Epic 弹出安全验证：请在飞牛「Chrome 浏览器」里手动完成验证后再点「立即领取」"
+            else:
+                message = ("Cookie 已写入，但 Epic 仍未登录（可能 Ego 里登录的不是同一个账号/会话已过期）。"
+                           "请确认在 Ego 打开 store.epicgames.com 能看到账号头像后重新导出再导入")
+            return (200 if ok else 422), {
+                "ok": ok,
+                "message": message,
+                "imported": res.get("imported", 0),
+                "cleared": res.get("cleared", 0),
+                "failed": res.get("failed", 0),
+                "skipped": res.get("skipped", 0),
+                "login_state": res.get("login_state", ""),
+                "detail": res.get("detail", ""),
+            }
+        finally:
+            self.import_lock.release()
+
     # ---------------------------------------------------------------------------
 # HTTP 服务
 # ---------------------------------------------------------------------------
@@ -746,6 +791,9 @@ def make_handler(ctx):
                         return self._json(code, payload)
                     if path == "/api/actions/heartbeat":
                         code, payload = ctx.api_action_heartbeat()
+                        return self._json(code, payload)
+                    if path == "/api/session/import":
+                        code, payload = ctx.api_session_import(body)
                         return self._json(code, payload)
                     if path == "/api/settings":
                         code, payload = ctx.api_settings_save(body)

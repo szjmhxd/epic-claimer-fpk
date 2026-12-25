@@ -738,3 +738,17 @@ a { color: var(--accent-text); }
   .debug-list .debug-item { flex-wrap: wrap; }
   .debug-thumb-link { width: 80px; height: 52px; }
 }
+/* ---------- Epic 登录态导入 ---------- */
+.import-block { padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
+.import-text { margin: 0; font-size: var(--text-subhead); line-height: 20px; color: var(--label-2); }
+.import-steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: var(--space-2); font-size: var(--text-subhead); line-height: 20px; color: var(--label); }
+.import-steps li::marker { color: var(--label-2); }
+.code-inline { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--text-footnote); background: var(--fill-2); color: var(--label); padding: 2px 6px; border-radius: 6px; overflow-wrap: anywhere; }
+.import-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.import-row .file-field { flex: 1 1 220px; min-width: 0; min-height: 44px; padding: 10px 12px; }
+.import-row .file-field::file-selector-button { margin-right: var(--space-2); padding: 6px 12px; min-height: 32px; border: 0; border-radius: var(--radius-sm); background: var(--fill-2); color: var(--label); font: inherit; cursor: pointer; }
+.import-row .btn { min-height: 44px; flex-shrink: 0; }
+.import-status { margin: var(--space-2) 0 0; padding: 0 var(--space-4); font-size: var(--text-footnote); line-height: 18px; color: var(--label-2); }
+.import-status.is-ok { color: var(--accent-text); }
+.import-status.is-bad { color: var(--label); font-weight: 600; }
+.import-status.is-busy { color: var(--label-2); }

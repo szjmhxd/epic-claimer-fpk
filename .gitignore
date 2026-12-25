@@ -10,3 +10,6 @@ __pycache__/
 *.tmp
 *.log
 .DS_Store
+# 浏览器导出的 Epic 登录 Cookie（包含凭据，绝不提交）
+epic-cookies*.json
+cookies*.json

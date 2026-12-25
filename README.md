@@ -1,6 +1,6 @@
 # Epic 免费游戏领取（epic-claimer）for 飞牛 fnOS
 
-原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（与「摄像头回放台」「飞牛小管家」一样接入**飞牛统一网关**：只走 Unix Socket，**不监听任何 TCP 端口、不需要访问令牌**，登录态由飞牛统一校验；桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面」可在浏览器新标签页独立打开），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
+原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（与「摄像头回放台」「飞牛小管家」一样接入**飞牛统一网关**：只走 Unix Socket，**不监听任何 TCP 端口、不需要访问令牌**，登录态由飞牛统一校验；桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面打开」可在浏览器新标签页独立打开），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
 
 > 核心思路：Epic 公开的免费游戏接口拿列表 → 通过 CDP 复用飞牛应用中心「Chrome 浏览器」（fygo-browser）里**已登录的 Epic 会话** → 打开官方 0 元结算页点击「下订单 / Place Order」→ 轮询订单结果 → 失败写日志并发 Webhook Hub 通知。
 
@@ -23,7 +23,7 @@
 | **免费** | 当前限免卡片（封面、**是否已领取**、失败原因、**免费时间窗口与剩余倒计时 + 剩余进度条**、在 Epic 查看）、**即将免费**列表、下次自动检查时间与失败重试时间；工具栏 **立即领取**（手动触发守护进程执行并自动刷新结果） |
 | **历史** | **历史免费游戏**（每次检查累计的免费场次，含历史状态，可按名称筛选）与 **本软件领取过的游戏列表**（新领取 / 当时已在库，按领取时间倒序） |
 | **通知** | 统一 / 特殊 Webhook 渠道状态、**四类事件**（领取成功 / 领取失败 / 登录丢失 / 无法访问）的统一开关与特殊渠道开关、**心跳状态**（上次成功、下次时间、次数、失败原因）、按事件**发送测试通知**、上次运行结果（逐游戏状态与失败原因）、**通知记录**（含渠道：统一 / 特殊）、**运行日志**（最近 120 行 + 下载完整 `claimer.log`）、**失败截图与页面快照**（领取失败 / 登录丢失 / 安全验证 / 异常时自动保存的 PNG 截图与 txt，可在线预览、查看原图、下载，自动保留最新 80 个） |
-| **设置** | 在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、**统一 Webhook URL** 与**特殊 Webhook URL**（各自可清除、留空不改）、**事件独立开关**（领取成功 / 领取失败 / 登录丢失 / 无法访问，及登录丢失 / 无法访问是否走特殊渠道）、**心跳开关与间隔**、通知冷却 —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
+| **设置** | **Epic 登录态导入**（从 Ego / Chrome 导出的 `epic-cookies.json` 替换飞牛 Chrome 浏览器的 Epic 登录态并自动验证）、在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、**统一 Webhook URL** 与**特殊 Webhook URL**（各自可清除、留空不改）、**事件独立开关**（领取成功 / 领取失败 / 登录丢失 / 无法访问，及登录丢失 / 无法访问是否走特殊渠道）、**心跳开关与间隔**、通知冷却 —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
 
 | 浅色 · 宽屏 | 深色 · 宽屏 |
 | --- | --- |
@@ -37,7 +37,7 @@
 
 - **原生、零依赖**：纯 Python 3 标准库（自带极简 WebSocket 客户端与 `http.server` 管理界面服务），不打包 Node / Chromium / Playwright，不占几百 MB，单包同时兼容 x86 与 arm（`platform=all`）。
 - **图形化管理界面**：内嵌 Web 管理界面（随守护进程同进程启动），可查当前限免 / 是否领取 / 免费时间倒计时 / 即将免费 / 历史免费游戏 / 本软件领取记录 / 领取失败通知记录与运行日志 / 定时任务与接下来 5 次运行时间，并支持立即领取、发送测试通知、在线修改设置。
-- **复用现有登录态**：不保存、不读取、不落盘 Epic 账号密码或 Cookie；直接复用飞牛「Chrome 浏览器」里的会话（与 `jlc-sign` 凭证同步同一套 CDP 习惯）。
+- **复用现有登录态**：不保存 Epic 账号密码；默认直接复用飞牛「Chrome 浏览器」里的会话（与 `jlc-sign` 凭证同步同一套 CDP 习惯）。飞牛浏览器过不了登录验证时，可用 `scripts/export_epic_cookies.py` 从本机 Ego / Chrome 导出 Epic Cookie，在界面「设置 → Epic 登录态」导入：Cookie 仅在内存中经 CDP 写入飞牛 Chrome 浏览器（由浏览器自身保存），不写入应用数据目录、不写日志、不回显。
 - **免费列表纯 HTTP**：调用 Epic 公开的 `freeGamesPromotions` 接口，同时给出「当前免费」与「即将免费」。
 - **幂等**：本地 `state.json` 记录每个 offer 的领取状态与场次结束时间，已领过的自动跳过；同一 offer 新一期免费活动会重新尝试。
 - **失败与事件可观测**：失败原因分类（浏览器 CDP 不可达 / 未登录 / 被安全验证拦截 / 结算页未找到下单按钮 / 验证码 / 下单超时 / 接口失败 / 脚本异常），失败时把页面**文本快照 + PNG 截图**落到 `debug/`（`*-login.png` / `*-security.png` / `*-fail.png` / `*-exception.png`），界面「通知」页可直接预览与下载，同时把结构化消息发给 Webhook Hub。
@@ -85,6 +85,7 @@ epic-claimer-fpk/
 ├─ vendor/app/ui/              管理界面前端（index.html / app.css / app.js / favicon.svg，无外链、无内联脚本）
 ├─ scripts/build-fpk.mjs       零依赖 fpk 打包脚本（Windows 可跑，沿用 fygo-cdp-forward-fpk 模板）
 ├─ scripts/setup_webhook_hub.py  用 Webhook Hub Agent API 一键建会话 + 三条任务（领取结果 / 登录丢失与无法访问 / 心跳监测）
+├─ scripts/export_epic_cookies.py  Windows 本机从 Ego / Edge / Chrome 导出 Epic 登录 Cookie（epic-cookies.json），供界面导入飞牛 Chrome 浏览器
 ├─ tests/                      单元测试 + Web 接口测试 + CDP 集成测试（本地 Chrome + mock 站点）
 └─ docs/                       补充文档与界面截图（docs/screenshots/）
 ```
@@ -99,7 +100,7 @@ epic-claimer-fpk/
 
 **安装步骤**
 
-1. 把 `dist/epic-claimer_1.2.1_all.fpk` 拷到 NAS。
+1. 把 `dist/epic-claimer_1.4.0_all.fpk` 拷到 NAS。
 2. fnOS 应用中心 → 手动安装 → 选择该 fpk（从 1.0.0 升级会保留配置与状态；升级向导里会尽量保留原有数据）。
 3. 装完自动启动，桌面会出现 **Epic 免费游戏** 图标（点开即图形界面），并在约 15 秒后进行首次自检：正常会直接领取当前免费游戏；若未登录 / CDP 不通，会按失败原因发 Webhook 通知（未配置 `WEBHOOK_URL` 时只写本地日志）。
 
@@ -214,12 +215,30 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | reason | 含义 / 处理 |
 | --- | --- |
 | `Chrome 浏览器 CDP 不可达` | `fygo-browser` 没运行 / 未安装 / CDP 网关端口变了。打开一次「Chrome 浏览器」应用，或检查 `CDP_BASE` |
-| `未登录 Epic 账号` / `登录态失效（被跳转到登录页）` | 在「Chrome 浏览器」里重新登录 epicgames.com |
+| `未登录 Epic 账号` / `登录态失效（被跳转到登录页）` | 在「Chrome 浏览器」里重新登录 epicgames.com；如果登录验证一直过不去，用下面「从 Ego / Chrome 导入 Epic 登录态」 |
 | `被安全验证拦截` / `下单后遇到安全验证 / 人机校验` / `下单后出现验证码` | Epic / Cloudflare / hCaptcha 风控。在 Chrome 里打开 `store.epicgames.com` 手动领一次；脚本会按重试冷却再试 |
 | `结算页未找到下单/获取按钮` | Epic 结算页可能改版，或页面加载超时。`/var/apps/epic-claimer/var/debug/*-fail.txt` 里有当时的页面文本，提 Issue 时请附上（去掉个人信息） |
 | `等待订单结果超时` | 点了下单但 75 秒内没看到成功/失败文案；看 debug 快照或手动到 Epic 订单页确认 |
 | `免费游戏列表接口请求失败` | 访问 `store-site-backend-static-ipv4.ak.epicgames.com` 失败（网络 / DNS / 代理） |
 | `脚本异常` | 代码异常，日志里有 traceback |
+
+### 从 Ego / Chrome 导入 Epic 登录态（登录验证过不去时）
+
+当飞牛「Chrome 浏览器」里 Epic 登录验证反复失败（例如邮箱安全码提示「错误回复。请刷新页面。」），可以在本机电脑用 Ego / Chrome 登录 Epic，再把登录 Cookie 导入飞牛 Chrome 浏览器：
+
+1. 在本机 Ego / Chrome 打开 `https://store.epicgames.com` 登录 Epic，确认右上角能看到账号头像；**登录成功后关闭该浏览器窗口**（释放 Cookies 数据库）。
+2. 在电脑的项目目录运行导出脚本（Windows；解密 Cookie 需要 `pycryptodome`，首次可执行 `python -m pip install pycryptodome`）：
+
+   ```powershell
+   python scripts/export_epic_cookies.py --browser ego --output epic-cookies.json
+   # 或 --browser auto 自动选择含 Epic 登录 Cookie 的最新浏览器配置
+   ```
+
+   脚本只导出 `epicgames.com` / `epicgames.dev` 域名的 Cookie，不会打印 Cookie 值；输出文件包含登录凭据，导入后请删除，不要提交到 git（`.gitignore` 已忽略 `epic-cookies*.json`）。
+3. 打开飞牛上的 epic-claimer 管理界面 → **设置 → Epic 登录态（从 Ego / Chrome 导入）** → 选择 `epic-cookies.json` → 点 **导入登录态**。后端会经 CDP 清理飞牛 Chrome 浏览器里旧的 epicgames Cookie、写入导入的 Cookie，并自动打开 Epic 账号页验证，约 10–45 秒返回是否 `已登录`。
+4. 验证成功后回「免费」页点「立即领取」，或在「通知 → 下载完整日志」里确认 `Epic 登录态: logged_in`。
+
+说明：导入的 Cookie 只在内存中经 CDP 写入飞牛「Chrome 浏览器」（由 Chrome 自己保存），不会写入 `/var/apps/epic-claimer/var/`，也不写日志；接口为 `POST /api/session/import`（仅允许 `epicgames.com` / `epicgames.dev` 域名，最多 500 个）。
 
 ## 日志与状态
 
@@ -233,9 +252,9 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 
 ## 安全说明
 
-- 不保存 Epic 账号、密码、Cookie、Token；CDP 只用于在同源页面上下文里读 DOM 与模拟鼠标点击。
+- 不保存 Epic 账号密码；不把 Epic Cookie 写入应用数据目录或日志——默认复用飞牛「Chrome 浏览器」自身保存的会话；从 Ego / Chrome 导入时仅经 CDP 写入该浏览器（具体字段校验后写入，最多 500 个、仅限 epicgames 域名）。CDP 只用于在同源页面上下文里读 DOM 与模拟鼠标点击。
 - `WEBHOOK_URL` / `WEBHOOK_SPECIAL_URL` 含接收 Token：只写在权限 600 的 `epic-claimer.env`（以及 `data/` 下 gitignored 的本地草稿），日志与界面里一律脱敏（`mask_secret`）；界面只显示域名前缀与尾号。
-- 管理界面鉴权：只监听飞牛统一网关的 Unix Socket（`app.sock`，权限 666 供网关进程连接），**不开放任何 TCP 端口**，登录态由飞牛统一校验，应用不设访问令牌或密码（与 `xiaomi-camera-viewer` 一致）。只有显式开启 `WEB_TCP=1` 调试时才会在 `WEB_HOST:WEB_PORT` 上额外提供 HTTP（请自行限制来源）。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「保存白名单设置项」，保存时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
+- 管理界面鉴权：只监听飞牛统一网关的 Unix Socket（`app.sock`，权限 666 供网关进程连接），**不开放任何 TCP 端口**，登录态由飞牛统一校验，应用不设访问令牌或密码（与 `xiaomi-camera-viewer` 一致）。只有显式开启 `WEB_TCP=1` 调试时才会在 `WEB_HOST:WEB_PORT` 上额外提供 HTTP（请自行限制来源）。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「导入 Epic 登录态」「保存白名单设置项」，保存设置时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
 - 不向任何第三方上报数据；只访问 Epic 官方域名（界面卡片封面图直连 Epic CDN）、本机 CDP 与你配置的 Webhook Hub。
 - 自动化领取处于 Epic 服务条款的灰色地带，存在风控 / 封号理论风险，请自行评估（建议用不常用的小号先试）。
 

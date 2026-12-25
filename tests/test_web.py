@@ -516,6 +516,49 @@ class WebTests(BaseWebTest):
         os.remove(txt)
         os.remove(log_path)
 
+    def test_12_session_import_endpoint(self):
+        # 请求体校验
+        code, data = self.post_json("/api/session/import", {})
+        self.assertEqual(code, 400)
+        self.assertFalse(data["ok"])
+        code, data = self.post_json("/api/session/import", {"cookies": []})
+        self.assertEqual(code, 400)
+        # 成功导入（mock epic.import_cookies，不连真实 CDP）
+        sample = [{"name": "EPIC_BEARER_TOKEN", "value": "tok", "domain": ".epicgames.com", "path": "/"}]
+        called = {}
+        def fake_import(cfg, log, cookies, **kw):
+            called["cookies"] = cookies
+            return {"imported": 1, "cleared": 2, "failed": 0, "skipped": 0, "login_state": "logged_in", "detail": "已登录"}
+        with mock.patch.object(epic, "import_cookies", side_effect=fake_import):
+            code, data = self.post_json("/api/session/import", {"cookies": sample})
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["imported"], 1)
+        self.assertEqual(data["login_state"], "logged_in")
+        self.assertEqual(called["cookies"], sample)
+
+        # 写入成功但仍未登录 → 422 且给出提示
+        with mock.patch.object(epic, "import_cookies", return_value={"imported": 1, "cleared": 0, "failed": 0, "skipped": 0, "login_state": "not_logged_in", "detail": "未登录（跳转到 Epic 登录页）"}):
+            code, data = self.post_json("/api/session/import", {"cookies": sample})
+        self.assertEqual(code, 422)
+        self.assertFalse(data["ok"])
+        self.assertIn("仍未登录", data["message"])
+
+        # 没有可导入的 Epic Cookie → 400
+        with mock.patch.object(epic, "import_cookies", side_effect=ValueError("没有可导入的 Epic Cookie")):
+            code, data = self.post_json("/api/session/import", {"cookies": sample})
+        self.assertEqual(code, 400)
+        self.assertIn("没有可导入", data["message"])
+
+        # 领取任务运行中 → 409
+        self.runner.running = True
+        try:
+            code, data = self.post_json("/api/session/import", {"cookies": sample})
+        finally:
+            self.runner.running = False
+        self.assertEqual(code, 409)
+        self.assertIn("正在运行", data["message"])
+
     def test_11_gateway_base_from_env(self):
         # 若飞牛网关把前缀剥掉后再转发，服务器仍可通过启动脚本导出的 EPIC_BASE_PATH 注入正确 <base>
         with mock.patch.dict(os.environ, {"EPIC_BASE_PATH": "/app/epic-claimer"}):

@@ -516,5 +516,100 @@ class DebugDumpTests(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(tmp, "ignore.log")))
 
 
+class ImportCookiesTests(unittest.TestCase):
+    def test_domain_filter(self):
+        self.assertTrue(epic._cookie_domain_allowed(".epicgames.com"))
+        self.assertTrue(epic._cookie_domain_allowed("store.epicgames.com"))
+        self.assertTrue(epic._cookie_domain_allowed("epicgames.com"))
+        self.assertTrue(epic._cookie_domain_allowed(".epicgames.dev"))
+        self.assertFalse(epic._cookie_domain_allowed("evil-epicgames.com"))
+        self.assertFalse(epic._cookie_domain_allowed("example.com"))
+        self.assertFalse(epic._cookie_domain_allowed(""))
+
+    def test_normalize_cookies(self):
+        items = [
+            {"name": "EPIC_BEARER_TOKEN", "value": "tok", "domain": ".epicgames.com", "path": "/", "secure": True, "httpOnly": True, "expires": 1893456000, "sameSite": "lax"},
+            {"name": "sid", "value": "v", "domain": "store.epicgames.com", "path": "/zh-CN", "secure": False, "httpOnly": False, "sameSite": "None"},
+            {"name": "evil", "value": "v", "domain": "example.com", "path": "/"},
+            {"name": "", "value": "v", "domain": ".epicgames.com"},
+            {"name": "noval", "domain": ".epicgames.com"},
+            "bad-item",
+        ]
+        out, skipped = epic.normalize_import_cookies(items)
+        self.assertEqual(skipped, 4)
+        self.assertEqual([c["name"] for c in out], ["EPIC_BEARER_TOKEN", "sid"])
+        self.assertEqual(out[0]["sameSite"], "Lax")
+        self.assertEqual(out[0]["expires"], 1893456000.0)
+        # sameSite=None 强制 secure
+        self.assertEqual(out[1]["sameSite"], "None")
+        self.assertTrue(out[1]["secure"])
+        self.assertNotIn("expires", out[1])
+        p0 = epic._cookie_cdp_params(out[0])
+        self.assertEqual(p0["domain"], ".epicgames.com")
+        self.assertNotIn("url", p0)
+        p1 = epic._cookie_cdp_params(out[1])
+        self.assertEqual(p1["url"], "https://store.epicgames.com/zh-CN")
+        self.assertNotIn("domain", p1)
+        with self.assertRaises(ValueError):
+            epic.normalize_import_cookies("not-a-list")
+        out2, skipped2 = epic.normalize_import_cookies([{"name": "x", "value": "y", "domain": "example.com"}])
+        self.assertEqual(out2, [])
+        self.assertEqual(skipped2, 1)
+
+    def test_import_cookies_mocked_cdp(self):
+        # 用假的 CDP / Page 验证清理旧 Cookie、写入、验证登录态流程，不依赖真实浏览器
+        calls = []
+
+        class FakeCDP:
+            def __init__(self):
+                self.closed = False
+            def call(self, method, params=None, timeout=10):
+                calls.append((method, params or {}))
+                if method == "Network.getCookies":
+                    return {"cookies": [{"name": "old", "domain": ".epicgames.com", "path": "/"}, {"name": "other", "domain": "example.com", "path": "/"}]}
+                if method == "Network.setCookie":
+                    return {"success": params.get("name") != "bad"}
+                return {}
+            def close(self):
+                self.closed = True
+
+        class FakePage:
+            def __init__(self, tab, log):
+                self.cdp = FakeCDP()
+            def goto(self, url, timeout=30):
+                return {"href": "https://www.epicgames.com/account/personal", "readyState": "complete", "text": "x" * 60, "title": "Account"}
+            def snapshot(self):
+                return {"href": "https://www.epicgames.com/account/personal", "readyState": "complete", "text": "x" * 60}
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = epic.Config.load(tmp)
+            orig_page, orig_new, orig_close, orig_cfg = epic.Page, epic.cdp_new_tab, epic.cdp_close_tab, epic.configure_cdp
+            orig_ver = epic.cdp_version
+            try:
+                epic.Page = FakePage
+                epic.cdp_new_tab = lambda url="about:blank": {"id": "tab-1"}
+                epic.cdp_close_tab = lambda tab_id, log=None: calls.append(("close", {"id": tab_id}))
+                epic.configure_cdp = lambda cfg: None
+                epic.cdp_version = lambda timeout=6: {"Browser": "Fake/1.0"}
+                res = epic.import_cookies(cfg, lambda *a, **k: None, [
+                    {"name": "EPIC_BEARER_TOKEN", "value": "v1", "domain": ".epicgames.com", "path": "/", "secure": True, "httpOnly": True},
+                    {"name": "bad", "value": "v2", "domain": ".epicgames.com", "path": "/"},
+                    {"name": "skip", "value": "v3", "domain": "example.com", "path": "/"},
+                ])
+            finally:
+                epic.Page, epic.cdp_new_tab, epic.cdp_close_tab, epic.configure_cdp, epic.cdp_version = orig_page, orig_new, orig_close, orig_cfg, orig_ver
+        self.assertEqual(res["imported"], 1)
+        self.assertEqual(res["failed"], 1)
+        self.assertEqual(res["skipped"], 1)
+        self.assertEqual(res["login_state"], "logged_in")
+        methods = [m for m, _ in calls]
+        self.assertIn("Network.deleteCookies", methods)
+        deleted = [p for m, p in calls if m == "Network.deleteCookies"]
+        self.assertEqual(deleted, [{"name": "old", "domain": ".epicgames.com", "path": "/"}])
+        self.assertIn(("close", {"id": "tab-1"}), calls)
+
+
 if __name__ == "__main__":
     unittest.main()

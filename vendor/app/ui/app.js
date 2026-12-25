@@ -1009,6 +1009,26 @@
       formRow('set-retry', '失败重试间隔（分钟）', '有失败项或未完成时，按这个间隔再次尝试（5–10080）', numberInput('set-retry', s.retry_cooldown_min, 5, 10080))
     ));
 
+    // Epic 登录态导入（用 Ego / Chrome 的登录信息替换飞牛 Chrome 浏览器的登录态）
+    out.push(el('h2', { class: 'list-section-header', text: 'Epic 登录态（从 Ego / Chrome 导入）' }));
+    var cookieFile = el('input', {
+      class: 'field file-field', id: 'set-cookie-file', type: 'file', accept: '.json,application/json',
+      'aria-describedby': 'import-status'
+    });
+    var importBtn = el('button', { type: 'button', class: 'btn btn--tinted', onclick: function () { importCookies(importBtn); } }, '导入登录态');
+    out.push(el('div', { class: 'list' },
+      el('div', { class: 'import-block' },
+        el('p', { class: 'import-text', text: '在飞牛「Chrome 浏览器」里过不了 Epic 登录验证时，可以用本机 Ego / Chrome 已登录的 Cookie 替换过去。Cookie 只写入飞牛 Chrome 浏览器，不会保存到 NAS 磁盘或日志里。' }),
+        el('ol', { class: 'import-steps' },
+          el('li', { text: '在 Ego / Chrome 打开 store.epicgames.com 登录 Epic，确认右上角能看到账号头像，然后关闭浏览器窗口' }),
+          el('li', {}, '在电脑的项目目录运行 ', el('code', { class: 'code-inline', text: 'python scripts/export_epic_cookies.py --browser ego --output epic-cookies.json' })),
+          el('li', { text: '回到本页选择生成的 epic-cookies.json，点「导入登录态」；约 10–45 秒后自动验证是否已登录 Epic' })),
+        el('div', { class: 'import-row' },
+          el('label', { class: 'visually-hidden', for: 'set-cookie-file', text: '选择导出的 Epic Cookie JSON 文件' }),
+          cookieFile,
+          importBtn))));
+    out.push(el('p', { class: 'import-status', id: 'import-status', role: 'status', 'aria-live': 'polite', text: '尚未导入。请选择从 Ego / Chrome 导出的 epic-cookies.json。' }));
+
     // 领取行为
     out.push(el('h2', { class: 'list-section-header', text: '领取行为' }));
     out.push(el('div', { class: 'list' },
@@ -1162,6 +1182,49 @@
   function readNumber(id) {
     var n = document.getElementById(id);
     return n ? n.value.trim() : '';
+  }
+
+  function setImportStatus(text, kind) {
+    var node = $('#import-status');
+    if (!node) return;
+    node.textContent = text;
+    node.className = 'import-status' + (kind ? ' is-' + kind : '');
+  }
+
+  function importCookies(btn) {
+    var input = $('#set-cookie-file');
+    var file = input && input.files && input.files[0];
+    if (!file) {
+      setImportStatus('请先选择 epic-cookies.json 文件（可用导出脚本生成）。', 'bad');
+      toast('请先选择 epic-cookies.json 文件', 'bad');
+      if (input) input.focus();
+      return;
+    }
+    btn.disabled = true;
+    setImportStatus('正在读取文件并向飞牛 Chrome 浏览器写入 Cookie，随后自动打开 Epic 账号页验证登录态（约 10–45 秒）…', 'busy');
+    file.text().then(function (txt) {
+      var data;
+      try {
+        data = JSON.parse(txt);
+      } catch (e) {
+        throw new Error('文件不是有效的 JSON，请用 scripts/export_epic_cookies.py 重新导出');
+      }
+      var cookies = Array.isArray(data) ? data : (data && data.cookies);
+      if (!Array.isArray(cookies) || !cookies.length) {
+        throw new Error('文件里没有 Cookie 数据，请确认已登录 Epic 后重新导出');
+      }
+      return api('session/import', { method: 'POST', body: { cookies: cookies } });
+    }).then(function (res) {
+      setImportStatus('导入成功：' + (res.message || '已登录 Epic') + '（写入 ' + (res.imported || 0) + ' 个 Cookie），现在可以回「免费」页点「立即领取」。', 'ok');
+      toast('Epic 登录态已导入并验证成功', 'ok');
+      loadTab('free', true);
+      loadTab('notify', true);
+    }).catch(function (err) {
+      setImportStatus('导入失败：' + (err.message || '未知错误'), 'bad');
+      toast(err.message || '导入失败', 'bad');
+    }).then(function () {
+      btn.disabled = false;
+    });
   }
 
   function saveSettings(btn) {

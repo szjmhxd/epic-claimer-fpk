@@ -310,6 +310,38 @@ class CdpIntegrationTests(unittest.TestCase):
         self.assertEqual(st.data["last_run"]["status"], "check_ok")
         self.assertEqual(st.data["last_run"]["pending"], 1)
 
+    def test_6_import_cookies_injects_into_chrome(self):
+        # 真实 Chrome：import_cookies 把导出的 Epic Cookie 写入浏览器 Cookie 存储（verify=False 不访问外网）
+        cookies = [
+            {"name": "EPIC_BEARER_TOKEN", "value": "integration-test-token", "domain": ".epicgames.com", "path": "/", "secure": True, "httpOnly": True, "sameSite": "Lax", "expires": int(time.time()) + 3600},
+            {"name": "epic_test_host_only", "value": "hv", "domain": "store.epicgames.com", "path": "/zh-CN", "secure": True, "httpOnly": False},
+            {"name": "ignored", "value": "x", "domain": "example.com", "path": "/"},
+        ]
+        res = epic.import_cookies(self.cfg, self.log, cookies, verify=False)
+        self.assertEqual(res["imported"], 2, res)
+        self.assertEqual(res["skipped"], 1, res)
+        self.assertEqual(res["failed"], 0, res)
+        # 用 CDP 读回验证
+        tab = epic.cdp_new_tab("about:blank")
+        page = epic.Page(tab, self.log)
+        try:
+            page.cdp.call("Network.enable", timeout=10)
+            got = page.cdp.call("Network.getCookies", {"urls": ["https://www.epicgames.com/", "https://store.epicgames.com/zh-CN"]}, timeout=10).get("cookies") or []
+            by_name = {c["name"]: c for c in got}
+            self.assertEqual(by_name["EPIC_BEARER_TOKEN"]["value"], "integration-test-token")
+            self.assertEqual(by_name["EPIC_BEARER_TOKEN"]["domain"], ".epicgames.com")
+            self.assertTrue(by_name["EPIC_BEARER_TOKEN"]["httpOnly"])
+            self.assertEqual(by_name["EPIC_BEARER_TOKEN"]["sameSite"], "Lax")
+            self.assertEqual(by_name["epic_test_host_only"]["value"], "hv")
+            self.assertNotIn("ignored", by_name)
+            # 清理，避免残留到其他用例（测试配置使用全新临时 Chrome 配置，但保持干净）
+            for c in got:
+                if c["name"] in ("EPIC_BEARER_TOKEN", "epic_test_host_only"):
+                    page.cdp.call("Network.deleteCookies", {"name": c["name"], "domain": c["domain"], "path": c.get("path") or "/"}, timeout=10)
+        finally:
+            page.close()
+            epic.cdp_close_tab(tab.get("id"), self.log)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
