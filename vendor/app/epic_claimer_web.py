@@ -12,6 +12,7 @@ epic-claimer 内嵌 Web 管理界面服务（纯 Python 标准库 http.server）
 """
 
 import atexit
+import hmac
 import json
 import os
 import socket
@@ -36,8 +37,11 @@ STATIC_TYPES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/trim-web-app.js": ("trim-web-app.js", "application/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+TESTABLE_EVENTS = ("test", "claim_success", "claim_failed", "login_lost", "unreachable", "heartbeat")
 STATUS_TEXT = {
     "pending": "待领取",
     "claimed": "已领取",
@@ -173,6 +177,35 @@ class WebContext:
         self.state_path = os.path.join(cfg.data_dir, "state.json")
         self.lock = threading.Lock()
         self.live_cache = {"ts": 0.0, "current": [], "upcoming": [], "error": "", "ok": False}
+        # 直接监听非回环地址（如 WEB_HOST=0.0.0.0）且请求不是来自本机/飞牛网关时，需要访问令牌
+        self.tcp_bind_non_loopback = (cfg.get("WEB_HOST") or "127.0.0.1").strip() not in LOOPBACK_HOSTS
+        self.access_token = (cfg.get("WEB_ACCESS_TOKEN") or "").strip()
+        self.token_file = os.path.join(cfg.data_dir, "web-access-token.txt")
+        if self.tcp_bind_non_loopback and not self.access_token:
+            self.access_token = self._load_or_create_token()
+            log(f"Web 界面以非回环地址对外监听：已启用访问令牌（明文见 {self.token_file}，也可在 epic-claimer.env 配置 WEB_ACCESS_TOKEN）")
+
+    def _load_or_create_token(self):
+        try:
+            with open(self.token_file, "r", encoding="utf-8") as fh:
+                tok = fh.read().strip()
+            if tok:
+                return tok
+        except OSError:
+            pass
+        import secrets
+        tok = secrets.token_urlsafe(24)
+        try:
+            os.makedirs(os.path.dirname(self.token_file), exist_ok=True)
+            with open(self.token_file, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(tok + "\n")
+            try:
+                os.chmod(self.token_file, 0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+        return tok
 
     # ---- 数据读取 ----
     def load_state(self):
@@ -229,16 +262,26 @@ class WebContext:
     def config_view(self):
         cfg = self.cfg
         url = (cfg.get("WEBHOOK_URL") or "").strip()
+        special = (cfg.get("WEBHOOK_SPECIAL_URL") or "").strip()
         return {
             "run_times": [f"{h:02d}:{m:02d}" for h, m in cfg.run_times()],
             "retry_cooldown_min": cfg.int("RETRY_COOLDOWN_MIN", 180),
             "notify_cooldown_hours": cfg.int("NOTIFY_COOLDOWN_HOURS", 12),
             "notify_success": cfg.bool("NOTIFY_SUCCESS"),
+            "notify_failure": cfg.bool("NOTIFY_FAILURE"),
+            "notify_login_lost": cfg.bool("NOTIFY_LOGIN_LOST"),
+            "notify_unreachable": cfg.bool("NOTIFY_UNREACHABLE"),
+            "notify_special_login_lost": cfg.bool("NOTIFY_SPECIAL_LOGIN_LOST"),
+            "notify_special_unreachable": cfg.bool("NOTIFY_SPECIAL_UNREACHABLE"),
+            "heartbeat_enabled": cfg.bool("HEARTBEAT_ENABLED"),
+            "heartbeat_interval_min": cfg.int("HEARTBEAT_INTERVAL_MIN", 5),
             "dry_run": cfg.bool("DRY_RUN"),
             "claim_timeout": cfg.int("CLAIM_TIMEOUT", 75),
             "page_timeout": cfg.int("PAGE_TIMEOUT", 45),
             "webhook_configured": bool(url),
             "webhook_masked": self.epic.mask_secret(url),
+            "webhook_special_configured": bool(special),
+            "webhook_special_masked": self.epic.mask_secret(special),
             "cdp_base": self.epic.cdp_base(),
             "country": cfg.get("COUNTRY", "CN"),
             "locale": cfg.get("LOCALE", "zh-CN"),
@@ -340,12 +383,41 @@ class WebContext:
         last_run = self.lean_last_run(state)
         recent = list(reversed(state.data.get("notifications") or []))
         recent_failures = [r for r in last_run["results"] if r["status"] == "failed"]
+        view = self.config_view()
+        hb = state.data.get("heartbeat") or {}
+        interval = max(1, self.cfg.int("HEARTBEAT_INTERVAL_MIN", 5))
+        hb_next = None
+        if self.cfg.bool("HEARTBEAT_ENABLED") and view["webhook_configured"] and hb.get("last_sent_ts"):
+            hb_next = _iso(float(hb["last_sent_ts"]) + interval * 60)
+        events = [
+            {"event": "claim_success", "label": "领取成功", "desc": "成功领到新游戏时通知",
+             "enabled": view["notify_success"], "special": False},
+            {"event": "claim_failed", "label": "领取失败", "desc": "下单失败 / 找不到按钮 / 超时 / 脚本异常等",
+             "enabled": view["notify_failure"], "special": False},
+            {"event": "login_lost", "label": "登录丢失", "desc": "Epic 未登录或被安全验证拦截，需要重新登录",
+             "enabled": view["notify_login_lost"], "special": view["webhook_special_configured"] and view["notify_special_login_lost"]},
+            {"event": "unreachable", "label": "无法访问", "desc": "Epic 免费列表接口请求失败或 Chrome CDP 不可达",
+             "enabled": view["notify_unreachable"], "special": view["webhook_special_configured"] and view["notify_special_unreachable"]},
+        ]
         return {
             "ok": True,
-            "webhook_configured": self.config_view()["webhook_configured"],
-            "webhook_masked": self.config_view()["webhook_masked"],
+            "webhook_configured": view["webhook_configured"],
+            "webhook_masked": view["webhook_masked"],
+            "webhook_special_configured": view["webhook_special_configured"],
+            "webhook_special_masked": view["webhook_special_masked"],
             "notify_cooldown_hours": self.cfg.int("NOTIFY_COOLDOWN_HOURS", 12),
-            "notify_success": self.cfg.bool("NOTIFY_SUCCESS"),
+            "notify_success": view["notify_success"],
+            "events": events,
+            "heartbeat": {
+                "enabled": view["heartbeat_enabled"] and view["webhook_configured"],
+                "configured": view["heartbeat_enabled"],
+                "interval_min": interval,
+                "last_ok": hb.get("last_ok") or "",
+                "last_attempt": hb.get("last_attempt") or "",
+                "last_error": hb.get("last_error") or "",
+                "count": int(hb.get("count") or 0),
+                "next_at": hb_next,
+            },
             "recent": recent,
             "cooldown_entries": len(state.data.get("notify") or {}),
             "last_run": last_run,
@@ -404,20 +476,36 @@ class WebContext:
 
         int_field("retry_cooldown_min", "RETRY_COOLDOWN_MIN", 5, 10080, "失败重试间隔（分钟）")
         int_field("notify_cooldown_hours", "NOTIFY_COOLDOWN_HOURS", 0, 720, "通知冷却（小时）")
+        int_field("heartbeat_interval_min", "HEARTBEAT_INTERVAL_MIN", 1, 1440, "心跳间隔（分钟）")
         int_field("claim_timeout", "CLAIM_TIMEOUT", 20, 600, "下单等待超时（秒）")
         int_field("page_timeout", "PAGE_TIMEOUT", 10, 300, "页面加载超时（秒）")
-        for field, env_key, label in (("notify_success", "NOTIFY_SUCCESS", "领取成功通知"), ("dry_run", "DRY_RUN", "试运行模式")):
+        bool_fields = (
+            ("notify_success", "NOTIFY_SUCCESS", "领取成功通知"),
+            ("notify_failure", "NOTIFY_FAILURE", "领取失败通知"),
+            ("notify_login_lost", "NOTIFY_LOGIN_LOST", "登录丢失通知"),
+            ("notify_unreachable", "NOTIFY_UNREACHABLE", "无法访问通知"),
+            ("notify_special_login_lost", "NOTIFY_SPECIAL_LOGIN_LOST", "登录丢失特殊渠道"),
+            ("notify_special_unreachable", "NOTIFY_SPECIAL_UNREACHABLE", "无法访问特殊渠道"),
+            ("heartbeat_enabled", "HEARTBEAT_ENABLED", "心跳"),
+            ("dry_run", "DRY_RUN", "试运行模式"),
+        )
+        for field, env_key, label in bool_fields:
             if field in payload:
                 updates[env_key] = "1" if bool(payload.get(field)) else "0"
-        if payload.get("clear_webhook"):
-            updates["WEBHOOK_URL"] = None
-        else:
-            raw_url = (payload.get("webhook_url") or "").strip()
+
+        def url_field(url_key, clear_key, env_key, label):
+            if payload.get(clear_key):
+                updates[env_key] = None
+                return
+            raw_url = (payload.get(url_key) or "").strip()
             if raw_url:
                 if any(c in raw_url for c in " \t\r\n") or not raw_url.lower().startswith(("http://", "https://")):
-                    errors["webhook_url"] = "接收 URL 应以 http:// 或 https:// 开头，且不能包含空白字符"
+                    errors[url_key] = f"{label}应以 http:// 或 https:// 开头，且不能包含空白字符"
                 else:
-                    updates["WEBHOOK_URL"] = raw_url
+                    updates[env_key] = raw_url
+
+        url_field("webhook_url", "clear_webhook", "WEBHOOK_URL", "统一接收 URL")
+        url_field("webhook_special_url", "clear_special_webhook", "WEBHOOK_SPECIAL_URL", "特殊渠道接收 URL")
         if errors:
             return 400, {"ok": False, "message": "请修正标红的项目后再保存", "errors": errors}
         if not updates:
@@ -432,7 +520,9 @@ class WebContext:
         epic.configure_cdp(self.cfg)
         if self.runner is not None:
             self.runner.wake.set()
-        self.log(f"Web 设置已保存：{', '.join(sorted(k for k, v in updates.items() if v is not None))}" + ("（清除 WEBHOOK_URL）" if updates.get("WEBHOOK_URL", "") is None and "WEBHOOK_URL" in updates else ""))
+        self.log(f"Web 设置已保存：{', '.join(sorted(k for k, v in updates.items() if v is not None))}"
+                 + ("（清除 WEBHOOK_URL）" if "WEBHOOK_URL" in updates and updates["WEBHOOK_URL"] is None else "")
+                 + ("（清除 WEBHOOK_SPECIAL_URL）" if "WEBHOOK_SPECIAL_URL" in updates and updates["WEBHOOK_SPECIAL_URL"] is None else ""))
         return 200, {"ok": True, "message": "已保存并立即生效", "settings": self.api_settings_get()}
 
     def api_action_run_now(self, payload):
@@ -444,27 +534,50 @@ class WebContext:
             return 200, {"ok": True, "queued": True, "message": "已开始检查并领取，稍后自动刷新结果"}
         return 409, {"ok": False, "message": "已有领取任务正在执行或排队中，请稍候"}
 
-    def api_action_test_webhook(self):
+    def api_action_test_webhook(self, payload=None):
         epic = self.epic
-        payload = {
-            "source": epic.APP_NAME, "app": f"{epic.APP_NAME}/{epic.APP_VERSION}", "event": "test", "level": "info",
-            "message": "Epic 免费游戏领取器 Webhook 测试消息（不是真正的领取失败）",
-            "time": epic.now_local().strftime("%Y-%m-%d %H:%M:%S"), "host": socket.gethostname(),
-        }
-        if not (self.cfg.get("WEBHOOK_URL") or "").strip():
-            return 400, {"ok": False, "message": "尚未配置 Webhook 接收 URL，请先在「设置」中填写"}
-        ok = epic.post_webhook(self.cfg, payload, self.log)
+        event = str((payload or {}).get("event") or "test").strip()
+        if event not in TESTABLE_EVENTS:
+            return 400, {"ok": False, "message": f"不支持的事件类型：{event}"}
+        msg = epic.build_test_payload(event)
+        if not (self.cfg.get("WEBHOOK_URL") or "").strip() and not (
+            (self.cfg.get("WEBHOOK_SPECIAL_URL") or "").strip() and event in ("login_lost", "unreachable")
+        ):
+            return 400, {"ok": False, "message": "尚未配置 Webhook 接收 URL，请先在「设置」中填写统一渠道或特殊渠道"}
+        state = self.load_state()
+        ok = epic.deliver_notification(self.cfg, state, msg, self.log, force=True, note="已发送（界面测试）")
         try:
-            state = self.load_state()
-            epic.record_notification(state, payload, ok, note="已发送（界面测试）" if ok else "发送失败（界面测试）")
             state.save()
         except Exception:  # noqa: BLE001
             pass
+        label = epic.event_label(event)
         return (200 if ok else 502), {
             "ok": ok,
             "sent": ok,
-            "message": "测试消息已发送，可到 Webhook Hub 后台「消息」里确认，并运行一次提醒任务" if ok
-            else "发送失败：请检查 WEBHOOK_URL 是否正确、Webhook Hub 是否可访问",
+            "event": event,
+            "message": (f"「{label}」测试消息已发送，可到 Webhook Hub 后台确认，并运行对应提醒任务" if ok
+                        else f"「{label}」测试消息发送失败：请检查接收 URL 是否正确、Webhook Hub 是否可访问"),
+        }
+
+    def api_action_heartbeat(self):
+        epic = self.epic
+        if not (self.cfg.get("WEBHOOK_URL") or "").strip():
+            return 400, {"ok": False, "message": "尚未配置统一渠道接收 URL，无法发送心跳"}
+        state = self.load_state()
+        ok = epic.maybe_send_heartbeat(self.cfg, state, self.log, self.runner, force=True)
+        return (200 if ok else 502), {
+            "ok": ok,
+            "sent": ok,
+            "message": "心跳已发送，可到 Webhook Hub「消息」里确认" if ok else "心跳发送失败：请检查统一渠道 URL 与 Webhook Hub 状态",
+        }
+
+    def auth_status(self, authenticated=False):
+        return {
+            "ok": True,
+            "app": {"name": self.epic.APP_NAME, "version": self.epic.APP_VERSION},
+            "auth_required": False,   # 由 Handler 按请求来源覆盖
+            "authenticated": bool(authenticated),
+            "host_bridge": True,
         }
 
 
@@ -547,6 +660,36 @@ def make_handler(ctx):
                 raise ValueError("请求体应为 JSON 对象")
             return data
 
+        def _auth_required(self):
+            # 只有「直接监听非回环地址 + 来自非本机的 TCP 请求」才需要访问令牌；
+            # 飞牛桌面网关（unix socket）与本机回环访问由飞牛登录态 / 本机权限保护。
+            if not ctx.tcp_bind_non_loopback:
+                return False
+            if not isinstance(self.server, _TCPServer):
+                return False
+            try:
+                peer = self.client_address[0]
+            except Exception:  # noqa: BLE001
+                return False
+            return peer not in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+        def _request_token(self, qs):
+            tok = (self.headers.get("X-Epic-Token") or "").strip()
+            if tok:
+                return tok
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            return ((qs.get("token") or [""])[0] or "").strip()
+
+        def _auth_ok(self, qs):
+            if not self._auth_required():
+                return True
+            tok = self._request_token(qs)
+            if not tok or not ctx.access_token:
+                return False
+            return hmac.compare_digest(tok, ctx.access_token)
+
         def _route(self, method, head_only=False):
             parsed = urlparse(self.path)
             path = parsed.path
@@ -562,6 +705,18 @@ def make_handler(ctx):
                 if method == "GET":
                     if path in STATIC_TYPES:
                         return self._serve_static(*STATIC_TYPES[path], head_only=head_only)
+                    if path == "/api/health":
+                        return self._json(200, {"ok": True, "app": ctx.epic.APP_NAME, "version": ctx.epic.APP_VERSION})
+                    if path == "/api/auth/status":
+                        required = self._auth_required()
+                        ok = self._auth_ok(qs)
+                        body = ctx.auth_status(authenticated=ok)
+                        body["auth_required"] = required
+                        body["token_file_hint"] = ctx.token_file if required else ""
+                        return self._json(200, body)
+                    if not self._auth_ok(qs):
+                        return self._json(401, {"ok": False, "error": "auth_required", "auth_required": True,
+                                                "message": "未获取到访问令牌，请按页面提示从飞牛桌面打开或填写访问令牌"})
                     if path == "/api/overview":
                         return self._json(200, ctx.api_overview())
                     if path == "/api/history/free":
@@ -574,16 +729,21 @@ def make_handler(ctx):
                         return self._json(200, ctx.api_logs(int((qs.get("lines") or ["80"])[0] or 80)))
                     if path == "/api/settings":
                         return self._json(200, ctx.api_settings_get())
-                    if path == "/api/health":
-                        return self._json(200, {"ok": True, "app": ctx.epic.APP_NAME, "version": ctx.epic.APP_VERSION})
                     return self._json(404, {"ok": False, "error": "not found", "path": path})
                 if method == "POST":
+                    # 访问令牌也可以放在请求体里（页面保存令牌后统一走 Header / query；这里仅放行 POST 携带 ?token=）
+                    if not self._auth_ok(qs):
+                        return self._json(401, {"ok": False, "error": "auth_required", "auth_required": True,
+                                                "message": "未获取到访问令牌，请按页面提示从飞牛桌面打开或填写访问令牌"})
                     body = self._read_body()
                     if path == "/api/actions/run-now":
                         code, payload = ctx.api_action_run_now(body)
                         return self._json(code, payload)
                     if path == "/api/actions/test-webhook":
-                        code, payload = ctx.api_action_test_webhook()
+                        code, payload = ctx.api_action_test_webhook(body)
+                        return self._json(code, payload)
+                    if path == "/api/actions/heartbeat":
+                        code, payload = ctx.api_action_heartbeat()
                         return self._json(code, payload)
                     if path == "/api/settings":
                         code, payload = ctx.api_settings_save(body)

@@ -715,3 +715,59 @@ a { color: var(--accent-text); }
   background: var(--bg-cell);
   border-radius: var(--radius-sm);
 }
+/* ---------- 飞牛宿主凭证 / 独立窗口引导 ---------- */
+.gate {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-5);
+  background: var(--bg-grouped);
+  overflow-y: auto;
+}
+.gate[hidden] { display: none; }
+.gate-card {
+  width: 100%;
+  max-width: 560px;
+  padding: var(--space-6);
+  border-radius: var(--radius-lg);
+  background: var(--bg-cell);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.12);
+}
+.gate-title { margin: 0 0 var(--space-2); font-size: 1.5rem; line-height: 1.25; font-weight: 700; }
+.gate-sub { margin: 0 0 var(--space-4); color: var(--label-2); font-size: var(--text-subhead); line-height: 22px; }
+.gate-steps { margin: 0 0 var(--space-4); padding-left: 1.35em; display: flex; flex-direction: column; gap: var(--space-3); font-size: var(--text-subhead); line-height: 22px; }
+.gate-steps strong { font-weight: 600; }
+.gate-steps code { font-family: var(--font-mono); font-size: 0.85em; background: var(--fill); padding: 1px 5px; border-radius: 5px; }
+.gate-form { display: flex; flex-direction: column; gap: var(--space-3); margin-top: var(--space-4); }
+.gate-error { margin: 0; color: var(--bad-text); font-size: var(--text-footnote); line-height: 18px; }
+.gate-actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+.browser-banner {
+  display: flex;
+  gap: var(--space-3);
+  align-items: flex-start;
+  margin: 0 var(--space-4) var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--fill-2);
+  color: var(--label);
+  font-size: var(--text-footnote);
+  line-height: 19px;
+}
+.browser-banner svg { width: 18px; height: 18px; flex-shrink: 0; color: var(--warn-text); margin-top: 1px; }
+.browser-banner-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.browser-banner-title { font-weight: 600; font-size: var(--text-subhead); }
+.browser-banner-sub { color: var(--label-2); }
+.browser-banner-actions { display: flex; gap: var(--space-1); flex-shrink: 0; align-items: center; }
+.browser-banner .btn { min-height: 36px; padding: 0 var(--space-3); font-size: var(--text-footnote); }
+@media (max-width: 640px) {
+  .toolbar-actions .btn-label { display: none; }
+  .browser-banner { flex-wrap: wrap; margin: 0 var(--space-3) var(--space-3); }
+  .gate-card { padding: var(--space-5); }
+}
+.mode-note { display: flex; align-items: center; gap: var(--space-1); margin-top: var(--space-2); font-size: var(--text-caption-1); color: var(--label-2); line-height: 16px; }
+.mode-note svg { width: 14px; height: 14px; flex-shrink: 0; }
+.test-row { display: flex; gap: var(--space-2); flex-wrap: wrap; align-items: center; }
+.test-row .field { flex: 1 1 160px; min-width: 0; }

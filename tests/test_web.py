@@ -200,6 +200,10 @@ class WebTests(BaseWebTest):
         self.assertEqual(len(data["recent_failures"]), 1)
         self.assertEqual(data["notify_cooldown_hours"], 12)
         self.assertFalse(data["notify_success"])
+        self.assertEqual([e["label"] for e in data["events"]], ["领取成功", "领取失败", "登录丢失", "无法访问"])
+        self.assertFalse(data["webhook_special_configured"])
+        self.assertEqual(data["heartbeat"]["interval_min"], 5)
+        self.assertTrue(data["heartbeat"]["enabled"])  # 默认开启，统一渠道已配置
 
         code, logs = self.get_json("/api/logs")
         self.assertEqual(code, 200)
@@ -326,7 +330,7 @@ class WebTests(BaseWebTest):
         # 测试通知：真实 post_webhook 用桩替换
         calls = []
 
-        def fake_post(cfg, payload, log):
+        def fake_post(cfg, payload, log, **kwargs):
             calls.append(payload)
             return True
 
@@ -343,7 +347,7 @@ class WebTests(BaseWebTest):
         self.assertTrue(after[0]["ok"])
 
         # 发送失败时返回 502 且记录未发送
-        epic.post_webhook = lambda cfg, payload, log: False
+        epic.post_webhook = lambda cfg, payload, log, **kwargs: False
         code, data = self.post_json("/api/actions/test-webhook", {})
         self.assertEqual(code, 502)
         self.assertFalse(data["ok"])
@@ -360,6 +364,91 @@ class WebTests(BaseWebTest):
         # 恢复
         code, data = self.post_json("/api/settings", {"webhook_url": "http://example.com/hook/epic-claimer/secret-token"})
         self.assertEqual(code, 200)
+
+    def test_08_event_channels_heartbeat_and_actions(self):
+        calls = []
+
+        def fake(cfg, payload, log, **kwargs):
+            calls.append((payload, kwargs))
+            return True
+
+        with mock.patch.object(epic, "post_webhook", side_effect=fake):
+            code, data = self.post_json("/api/settings", {
+                "notify_success": True, "notify_failure": False, "notify_login_lost": True, "notify_unreachable": False,
+                "notify_special_login_lost": True, "notify_special_unreachable": True,
+                "heartbeat_enabled": True, "heartbeat_interval_min": 7,
+                "webhook_special_url": "http://example.com/hook/epic-claimer-alert/special-token",
+            })
+            self.assertEqual(code, 200, data)
+            s = data["settings"]
+            self.assertTrue(s["notify_success"])
+            self.assertFalse(s["notify_failure"])
+            self.assertTrue(s["notify_login_lost"])
+            self.assertFalse(s["notify_unreachable"])
+            self.assertTrue(s["webhook_special_configured"])
+            self.assertNotIn("special-token", s["webhook_special_masked"])
+            self.assertEqual(s["heartbeat_interval_min"], 7)
+            with open(self.cfg.env_file, "r", encoding="utf-8") as fh:
+                env_text = fh.read()
+            self.assertIn("NOTIFY_FAILURE=0", env_text)
+            self.assertIn("NOTIFY_LOGIN_LOST=1", env_text)
+            self.assertIn("HEARTBEAT_INTERVAL_MIN=7", env_text)
+            self.assertIn("WEBHOOK_SPECIAL_URL=http://example.com/hook/epic-claimer-alert/special-token", env_text)
+
+            code, n = self.get_json("/api/notifications")
+            self.assertEqual(code, 200)
+            self.assertTrue(n["webhook_special_configured"])
+            ev = {e["event"]: e for e in n["events"]}
+            self.assertFalse(ev["claim_failed"]["enabled"])
+            self.assertTrue(ev["login_lost"]["special"])
+            self.assertTrue(ev["unreachable"]["special"])
+            self.assertFalse(ev["claim_success"]["special"])
+
+            # 测试「登录丢失」：统一 + 特殊都发，event 保持 login_lost 供 Webhook Hub 路由匹配
+            code, data = self.post_json("/api/actions/test-webhook", {"event": "login_lost"})
+            self.assertEqual(code, 200, data)
+            self.assertEqual([kw.get("channel") for _p, kw in calls], ["统一", "特殊"])
+            self.assertEqual(calls[0][0]["event"], "login_lost")
+            self.assertTrue(calls[0][0]["test"])
+            self.assertEqual(calls[0][0]["level"], "info")
+
+            # 不支持的事件 → 400
+            code, data = self.post_json("/api/actions/test-webhook", {"event": "nope"})
+            self.assertEqual(code, 400)
+
+            # 手动心跳
+            calls.clear()
+            code, data = self.post_json("/api/actions/heartbeat", {})
+            self.assertEqual(code, 200, data)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0]["event"], "heartbeat")
+            self.assertEqual([kw.get("channel") for _p, kw in calls], ["统一"])
+            n2 = self.get_json("/api/notifications")[1]
+            self.assertEqual(n2["heartbeat"]["count"], 1)
+            self.assertTrue(n2["heartbeat"]["last_ok"])
+            self.assertTrue(n2["heartbeat"]["next_at"])
+
+            # 清除特殊渠道
+            code, data = self.post_json("/api/settings", {"clear_special_webhook": True})
+            self.assertEqual(code, 200, data)
+            self.assertFalse(data["settings"]["webhook_special_configured"])
+            with open(self.cfg.env_file, "r", encoding="utf-8") as fh:
+                self.assertNotIn("WEBHOOK_SPECIAL_URL=", fh.read())
+            # 还原通知开关，避免影响其他用例
+            self.post_json("/api/settings", {
+                "notify_success": False, "notify_failure": True, "notify_login_lost": True, "notify_unreachable": True,
+                "notify_special_login_lost": True, "notify_special_unreachable": True, "heartbeat_enabled": True, "heartbeat_interval_min": 5,
+            })
+
+    def test_09_auth_status_public_and_no_auth_on_loopback(self):
+        code, data = self.get_json("/api/auth/status")
+        self.assertEqual(code, 200)
+        self.assertFalse(data["auth_required"])
+        self.assertTrue(data["host_bridge"])
+        # 静态资源里包含飞牛宿主桥 SDK（供页面获取 token）
+        code, _, js = self.request("/trim-web-app.js")
+        self.assertEqual(code, 200)
+        self.assertIn("getSessionCredentials", js.decode("utf-8", "replace"))
 
 
 class HelperTests(unittest.TestCase):
@@ -418,6 +507,24 @@ class HelperTests(unittest.TestCase):
                 if servers is not None:
                     servers.shutdown_all()
                     self.assertFalse(os.path.exists(sock))
+
+    def test_access_token_auto_generated_for_non_loopback(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = epic.Config.load(d)
+            cfg["WEB_HOST"] = "0.0.0.0"
+            log = epic.Logger(None, echo=False)
+            ctx1 = epic_claimer_web.WebContext(epic, cfg, log, None)
+            self.assertTrue(ctx1.tcp_bind_non_loopback)
+            self.assertTrue(ctx1.access_token)
+            self.assertTrue(os.path.exists(ctx1.token_file))
+            tok = open(ctx1.token_file, encoding="utf-8").read().strip()
+            self.assertEqual(tok, ctx1.access_token)
+            ctx2 = epic_claimer_web.WebContext(epic, cfg, log, None)
+            self.assertEqual(ctx2.access_token, tok)
+            # 回环监听不启用令牌门槛
+            cfg2 = epic.Config.load(d)
+            ctx3 = epic_claimer_web.WebContext(epic, cfg2, log, None)
+            self.assertFalse(ctx3.tcp_bind_non_loopback)
 
     def test_update_env_file_preserves_comments(self):
         with tempfile.TemporaryDirectory() as d:
@@ -486,7 +593,7 @@ class HelperTests(unittest.TestCase):
             saved = epic.State.load(os.path.join(d, "state.json"))
             notes = saved.data.get("notifications") or []
             self.assertEqual(len(notes), 1)
-            self.assertEqual(notes[0]["event"], "claim_failed")
+            self.assertEqual(notes[0]["event"], "unreachable")
             self.assertTrue(notes[0]["ok"])
             ctx = epic_claimer_web.WebContext(epic, cfg, log, None)
             n = ctx.api_notifications()

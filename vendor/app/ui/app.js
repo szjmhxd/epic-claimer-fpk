@@ -53,15 +53,26 @@
   };
 
   var EVENT_TEXT = {
-    claim_failed: '领取失败',
     claim_success: '领取成功',
+    claim_failed: '领取失败',
+    login_lost: '登录丢失',
+    unreachable: '无法访问',
+    heartbeat: '心跳',
     test: '测试通知'
   };
 
+  var TOKEN_KEY = 'epic-claimer.token';
+  var HINT_KEY = 'epic-claimer.browser-hint-dismissed';
   var TABS = ['free', 'history', 'notify', 'settings'];
 
   var state = {
     tab: 'free',
+    apiToken: '',
+    hostToken: '',
+    embedded: false,
+    auth: null,
+    browserHintDismissed: false,
+    testEvent: 'test',
     data: {
       overview: null,
       historyFree: null,
@@ -78,7 +89,8 @@
     clock: { epoch: 0, at: 0 },
     runTimer: null,
     toastTimer: null,
-    clearArm: 0
+    clearArm: 0,
+    clearArmKey: ''
   };
 
   // ----- 小工具 -----
@@ -128,8 +140,39 @@
     });
   }
 
+  function storedToken() {
+    try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+  }
+
+  function saveToken(tok) {
+    state.apiToken = tok || '';
+    try {
+      if (tok) localStorage.setItem(TOKEN_KEY, tok);
+      else localStorage.removeItem(TOKEN_KEY);
+    } catch (e) { /* 隐私模式忽略 */ }
+  }
+
+  function urlToken() {
+    try { return new URLSearchParams(location.search).get('token') || ''; } catch (e) { return ''; }
+  }
+
+  function isEmbedded() {
+    try { return window.parent !== window; } catch (e) { return true; }
+  }
+
+  function standaloneUrl() {
+    return location.origin + BASE + (location.hash || '#/' + state.tab);
+  }
+
+  function openStandalone() {
+    var url = standaloneUrl();
+    var w = window.open(url, '_blank', 'noopener');
+    if (!w) toast('浏览器拦截了新窗口：请允许本站弹出窗口，或手动复制地址在新标签页打开', 'bad', 6000);
+  }
+
   function api(path, options) {
     var opts = Object.assign({ method: 'GET', headers: { 'Accept': 'application/json' } }, options || {});
+    if (state.apiToken) opts.headers = Object.assign({ 'X-Epic-Token': state.apiToken }, opts.headers);
     if (opts.body !== undefined && typeof opts.body !== 'string') {
       opts.body = JSON.stringify(opts.body);
       opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers);
@@ -340,13 +383,20 @@
       foot.appendChild(el('strong', { text: '下次自动检查' }));
       foot.appendChild(el('span', { text: whenText(sch.next_run_at) }));
       if (o.config && o.config.run_times) foot.appendChild(el('span', { text: ' · 每日 ' + o.config.run_times.join('、') }));
+      foot.appendChild(el('div', { class: 'mode-note' }, icon(state.hostToken ? 'checkCircle' : 'external'),
+        el('span', { text: state.hostToken ? '飞牛 Web 弹窗 · 已获取宿主凭证' : '独立窗口 / 浏览器访问' })));
     } else {
       foot.appendChild(el('span', { text: '正在读取计划…' }));
     }
 
-    // 工具栏
+    // 工具栏：任何页签都可以「独立窗口打开」（新标签页直接打开同一个飞牛网关地址）
     var actions = $('#toolbar-actions');
     clear(actions);
+    actions.appendChild(el('button', {
+      type: 'button', class: 'btn btn--tinted btn--compact',
+      title: state.embedded ? '在新标签页中独立打开（飞牛登录态自动复用）' : '在新标签页中重新打开本页面',
+      'aria-label': '独立窗口打开', onclick: openStandalone
+    }, icon('external'), el('span', { class: 'btn-label', text: '独立窗口' })));
     if (tab === 'free') {
       var busy = o && o.daemon && (o.daemon.run_state === 'running' || o.daemon.run_state === 'queued');
       var preview = o && o.daemon && o.daemon.active === false;
@@ -664,35 +714,61 @@
     if (!n) { renderView(); return; }
     var out = [];
 
-    // Webhook Hub 配置状态
-    var statusTag = n.webhook_configured
-      ? el('span', { class: 'tag is-ok' }, icon('checkCircle'), el('span', { text: '已配置' }))
-      : el('span', { class: 'tag is-bad' }, icon('alert'), el('span', { text: '未配置' }));
-    out.push(el('h2', { class: 'list-section-header', text: 'Webhook Hub 通知' }));
-    out.push(el('div', { class: 'list' },
+    // 通知渠道与事件
+    out.push(el('h2', { class: 'list-section-header', text: '通知渠道与事件' }));
+    var evRows = (n.events || []).map(function (ev) {
+      var tags = [
+        el('span', { class: 'tag ' + (ev.enabled ? 'is-ok' : 'is-muted') }, icon(ev.enabled ? 'checkCircle' : 'minus'),
+          el('span', { text: '统一 ' + (ev.enabled ? '开' : '关') }))
+      ];
+      if (ev.event === 'login_lost' || ev.event === 'unreachable') {
+        tags.push(el('span', { class: 'tag ' + (ev.special ? 'is-ok' : 'is-muted') }, icon(ev.special ? 'checkCircle' : 'minus'),
+          el('span', { text: '特殊 ' + (ev.special ? '开' : '关') })));
+      }
+      return el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: ev.label }), el('small', { text: ev.desc || '' })),
+        el('div', { class: 'test-row' }, tags));
+    });
+    var hb = n.heartbeat || {};
+    var hbTag = hb.enabled
+      ? el('span', { class: 'tag is-ok' }, icon('checkCircle'), el('span', { text: '每 ' + hb.interval_min + ' 分钟' }))
+      : el('span', { class: 'tag is-muted' }, icon('minus'), el('span', { text: '关闭' }));
+    var hbSub = hb.last_ok
+      ? '上次成功 ' + fmtDateTime(hb.last_ok) + (hb.next_at ? ' · 下次 ' + fmtNice(hb.next_at) : '') + ' · 累计 ' + (hb.count || 0) + ' 次'
+      : (hb.configured ? '尚未发送过心跳，需配置统一渠道 URL' : '未开启');
+    if (hb.last_error) hbSub += ' · ' + hb.last_error;
+    var channelRows = [
       el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: 'Webhook 接收地址' }), el('small', { text: n.webhook_configured ? n.webhook_masked : '未配置时失败通知不会推送' })),
-        statusTag
-      ),
+        el('div', { class: 'static-label' }, el('span', { text: '统一通知渠道' }), el('small', { text: n.webhook_configured ? n.webhook_masked : '未配置（Webhook Hub 主会话接收 URL）' })),
+        n.webhook_configured ? el('span', { class: 'tag is-ok' }, icon('checkCircle'), el('span', { text: '已配置' }))
+          : el('span', { class: 'tag is-bad' }, icon('alert'), el('span', { text: '未配置' }))),
       el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '领取失败时' }), el('small', { text: '消息包含「领取失败」、游戏名与失败原因' })),
-        el('span', { class: 'static-value', text: '发送通知' })
-      ),
+        el('div', { class: 'static-label' }, el('span', { text: '特殊告警渠道' }), el('small', { text: n.webhook_special_configured ? n.webhook_special_masked : '可选：给登录丢失 / 无法访问单独加一个渠道' })),
+        n.webhook_special_configured ? el('span', { class: 'tag is-ok' }, icon('checkCircle'), el('span', { text: '已配置' }))
+          : el('span', { class: 'tag is-muted' }, icon('minus'), el('span', { text: '未配置' }))),
       el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '相同失败的通知冷却' }), el('small', { text: '冷却期内同一失败不重复推送，但会记入下方记录' })),
-        el('span', { class: 'static-value', text: n.notify_cooldown_hours ? n.notify_cooldown_hours + ' 小时' : '不限制' })
-      ),
+        el('div', { class: 'static-label' }, el('span', { text: '相同事件的通知冷却' }), el('small', { text: '冷却期内同一事件不重复推送，但会记入下方记录' })),
+        el('span', { class: 'static-value', text: n.notify_cooldown_hours ? n.notify_cooldown_hours + ' 小时' : '不限制' })),
       el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '领取成功通知' })),
-        el('span', { class: 'tag ' + (n.notify_success ? 'is-ok' : 'is-muted') }, icon(n.notify_success ? 'checkCircle' : 'minus'), el('span', { text: n.notify_success ? '开启' : '关闭' }))
-      )
-    ));
+        el('div', { class: 'static-label' }, el('span', { text: '心跳（失联监测）' }), el('small', { text: hbSub })),
+        hbTag)
+    ];
+    out.push(el('div', { class: 'list' }, channelRows, evRows));
 
     // 测试与设置入口
-    var testBtn = el('button', { type: 'button', class: 'btn btn--tinted btn--block', onclick: function () { sendTestWebhook(testBtn); } }, icon('bell'), '发送测试通知');
+    var testSel = el('select', { class: 'field', id: 'test-event', 'aria-label': '选择要测试的通知类型' },
+      el('option', { value: 'test' }, '通用测试通知'),
+      el('option', { value: 'claim_success' }, '领取成功'),
+      el('option', { value: 'claim_failed' }, '领取失败'),
+      el('option', { value: 'login_lost' }, '登录丢失（会同时测特殊渠道）'),
+      el('option', { value: 'unreachable' }, '无法访问（会同时测特殊渠道）'),
+      el('option', { value: 'heartbeat' }, '心跳'));
+    testSel.value = state.testEvent;
+    testSel.addEventListener('change', function () { state.testEvent = testSel.value; });
+    var testBtn = el('button', { type: 'button', class: 'btn btn--tinted', onclick: function () { sendTestWebhook(testBtn); } }, icon('bell'), '发送测试');
     var card = el('section', { class: 'card' },
-      testBtn,
-      el('p', { class: 'form-hint', text: '测试通知会真正发到 Webhook Hub，用来确认地址可用，并留下一条测试记录。' }),
+      el('div', { class: 'test-row' }, testSel, testBtn),
+      el('p', { class: 'form-hint', text: '测试消息会真正发到 Webhook Hub，用来确认渠道与路由规则可用；选择「登录丢失 / 无法访问」时会同时发往特殊渠道（如已配置）。' }),
       el('div', { style: { height: 'var(--space-3)' } }),
       el('button', { type: 'button', class: 'btn btn--plain btn--block', onclick: function () { switchTab('settings'); } }, '修改通知设置')
     );
@@ -740,16 +816,18 @@
       out.push(el('div', { class: 'card' }, el('p', { class: 't-subhead t-secondary', text: '还没有通知记录。发生领取失败、点击「发送测试通知」后会记录在这里。' })));
     } else {
       out.push(el('div', { class: 'list' }, n.recent.map(function (r) {
-        var isFail = r.event === 'claim_failed';
-        var evText = EVENT_TEXT[r.event] || r.event || '通知';
+        var ev = r.event || '';
+        var isAlert = ev === 'claim_failed' || ev === 'login_lost' || ev === 'unreachable';
+        var evText = EVENT_TEXT[ev] || ev || '通知';
+        var chan = r.channel && r.channel !== '统一' ? ' · ' + r.channel + '渠道' : '';
         return el('div', { class: 'result-row' },
           el('div', { class: 'row-main' },
-            el('span', { class: 'row-title', text: evText + ' · ' + (r.ok ? '已推送' : '未推送') }),
+            el('span', { class: 'row-title', text: evText + chan + ' · ' + (r.ok ? '已推送' : '未推送') }),
             el('span', { class: 'row-sub', text: (r.message || '').slice(0, 120) }),
             el('span', { class: 'row-sub', text: fmtDateTime(r.time) + (r.note ? ' · ' + r.note : '') })
           ),
-          el('span', { class: 'tag ' + (r.ok ? 'is-ok' : (isFail ? 'is-bad' : 'is-muted')) },
-            icon(r.ok ? 'checkCircle' : (isFail ? 'alert' : 'minus')),
+          el('span', { class: 'tag ' + (r.ok ? 'is-ok' : (isAlert ? 'is-bad' : 'is-muted')) },
+            icon(r.ok ? 'checkCircle' : (isAlert ? 'alert' : 'minus')),
             el('span', { text: r.ok ? '已发送' : (r.note && r.note.indexOf('冷却') >= 0 ? '冷却中' : '未发送') }))
         );
       })));
@@ -774,7 +852,7 @@
     btn.disabled = true;
     var old = btn.textContent;
     btn.textContent = '发送中…';
-    api('actions/test-webhook', { method: 'POST', body: {} }).then(function (res) {
+    api('actions/test-webhook', { method: 'POST', body: { event: state.testEvent || 'test' } }).then(function (res) {
       toast(res.message || '测试通知已发送', 'ok', 6000);
     }).catch(function (err) {
       toast(err.message || '测试通知发送失败', 'bad', 6000);
@@ -913,25 +991,70 @@
         el('span', { class: 'static-value', text: '自动' }))
     ));
 
-    // Webhook Hub 通知
-    out.push(el('h2', { class: 'list-section-header', text: 'Webhook Hub 通知' }));
+    // Webhook Hub 通知渠道
+    out.push(el('h2', { class: 'list-section-header', text: '通知渠道（Webhook Hub）' }));
     var hookInput = el('input', {
       class: 'field', id: 'set-webhook', type: 'password', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
-      placeholder: s.webhook_configured ? '已保存：' + s.webhook_masked + '（留空保持不变）' : 'http://<Webhook Hub 地址>/hook/<会话>',
+      placeholder: s.webhook_configured ? '已保存：' + s.webhook_masked + '（留空保持不变）' : 'http://<Webhook Hub 地址>/hook/epic-claimer/<Token>',
       value: ''
     });
     hookInput.addEventListener('input', function () { state.settingsDirty = true; });
-    var clearBtn = el('button', { type: 'button', class: 'btn btn--danger', onclick: function () { armClear(clearBtn); } }, '清除 Webhook 地址');
+    var specialInput = el('input', {
+      class: 'field', id: 'set-webhook-special', type: 'password', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
+      placeholder: s.webhook_special_configured ? '已保存：' + s.webhook_special_masked + '（留空保持不变）' : '可选：登录丢失 / 无法访问单独发到另一个 Webhook 接收 URL',
+      value: ''
+    });
+    specialInput.addEventListener('input', function () { state.settingsDirty = true; });
+    var clearBtn = el('button', { type: 'button', class: 'btn btn--danger', onclick: function () { armClear(clearBtn, 'webhook'); } }, '清除');
     clearBtn.disabled = !s.webhook_configured;
+    var clearSpecialBtn = el('button', { type: 'button', class: 'btn btn--danger', onclick: function () { armClear(clearSpecialBtn, 'special'); } }, '清除');
+    clearSpecialBtn.disabled = !s.webhook_special_configured;
     out.push(el('div', { class: 'list' },
-      formRow('set-webhook', 'Webhook 接收 URL', '在 Webhook Hub 后台为本应用创建的会话接收地址，用于领取失败时推送通知；留空表示不修改', hookInput),
+      formRow('set-webhook', '统一通知渠道', '所有开启事件的默认接收 URL（推荐用 Webhook Hub 的 epic-claimer 会话）；留空表示不修改', hookInput),
       el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '当前状态' }), el('small', { text: s.webhook_configured ? '已配置：' + s.webhook_masked : '未配置，领取失败时只写本地日志' })),
+        el('div', { class: 'static-label' }, el('span', { text: '统一渠道状态' }), el('small', { text: s.webhook_configured ? '已配置：' + s.webhook_masked : '未配置，通知只写本地日志' })),
         clearBtn),
-      formRow('set-notify-cooldown', '相同失败通知冷却（小时）', '相同原因重复失败时的静默时长，0 表示每次都推送（0–720）', numberInput('set-notify-cooldown', s.notify_cooldown_hours, 0, 720)),
+      formRow('set-webhook-special', '特殊告警渠道（可选）', '给「登录丢失 / 无法访问」额外加一个渠道，例如更醒目的邮箱 / PushPlus 会话；统一渠道仍会照常发送', specialInput),
       el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '领取成功也发通知' }), el('small', { text: '默认只在领取失败时通知' })),
-        switchControl('set-notify-success', '领取成功也发通知', !!s.notify_success))
+        el('div', { class: 'static-label' }, el('span', { text: '特殊渠道状态' }), el('small', { text: s.webhook_special_configured ? '已配置：' + s.webhook_special_masked : '未配置（仅用统一渠道）' })),
+        clearSpecialBtn)
+    ));
+
+    // 通知事件（每个事件独立开关）
+    out.push(el('h2', { class: 'list-section-header', text: '通知事件（独立开关）' }));
+    var specialHint = s.webhook_special_configured ? '' : '（先配置特殊渠道 URL 才会生效）';
+    out.push(el('div', { class: 'list' },
+      el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: '领取成功' }), el('small', { text: '成功领到新游戏时通知统一渠道' })),
+        switchControl('set-notify-success', '领取成功通知', !!s.notify_success)),
+      el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: '领取失败' }), el('small', { text: '下单失败 / 找不到按钮 / 超时 / 脚本异常等' })),
+        switchControl('set-notify-failure', '领取失败通知', !!s.notify_failure)),
+      el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: '登录丢失' }), el('small', { text: 'Epic 未登录或被安全验证拦截，通知统一渠道' })),
+        switchControl('set-notify-login-lost', '登录丢失通知', !!s.notify_login_lost)),
+      el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: '无法访问' }), el('small', { text: 'Epic 免费列表接口失败或 Chrome 浏览器 CDP 不可达，通知统一渠道' })),
+        switchControl('set-notify-unreachable', '无法访问通知', !!s.notify_unreachable)),
+      el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: '登录丢失 → 特殊渠道' }), el('small', { text: '额外发到特殊告警渠道' + specialHint })),
+        switchControl('set-notify-special-login-lost', '登录丢失特殊渠道', !!s.notify_special_login_lost)),
+      el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: '无法访问 → 特殊渠道' }), el('small', { text: '额外发到特殊告警渠道' + specialHint })),
+        switchControl('set-notify-special-unreachable', '无法访问特殊渠道', !!s.notify_special_unreachable)),
+      formRow('set-notify-cooldown', '相同事件通知冷却（小时）', '同一事件 / 原因重复触发时的静默时长，0 表示每次都推送（0–720）', numberInput('set-notify-cooldown', s.notify_cooldown_hours, 0, 720))
+    ));
+
+    // 心跳
+    out.push(el('h2', { class: 'list-section-header', text: '心跳（失联监测）' }));
+    out.push(el('div', { class: 'list' },
+      el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: '定时向统一渠道发送心跳' }), el('small', { text: '参考 clawhunt_vm：Webhook Hub 定时检查「最近 10 分钟没有心跳」时告警，用来发现应用停止运行 / NAS 断网' })),
+        switchControl('set-heartbeat-enabled', '发送心跳', !!s.heartbeat_enabled)),
+      formRow('set-heartbeat-interval', '心跳间隔（分钟）', '建议 5 分钟（1–1440）；Webhook Hub 心跳任务按 */5 检查最近 10 分钟', numberInput('set-heartbeat-interval', s.heartbeat_interval_min, 1, 1440)),
+      el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: '心跳接收地址' }), el('small', { text: '使用上面的统一通知渠道 URL（WEBHOOK_URL）' })),
+        el('span', { class: 'static-value', text: s.webhook_configured ? '统一渠道' : '未配置' }))
     ));
 
     var saveBtn = el('button', { type: 'button', class: 'btn btn--prominent btn--block', onclick: function () { saveSettings(saveBtn); } }, '保存设置');
@@ -940,28 +1063,31 @@
     setChildren(view, out);
   }
 
-  function armClear(btn) {
+  function armClear(btn, key) {
     if (btn.disabled) return;
-    if (Date.now() - state.clearArm < 4000) {
+    if (Date.now() - state.clearArm < 4000 && state.clearArmKey === key) {
       state.clearArm = 0;
-      clearWebhook(btn);
+      state.clearArmKey = '';
+      clearWebhook(btn, key);
       return;
     }
     state.clearArm = Date.now();
+    state.clearArmKey = key;
     var original = btn.textContent;
-    btn.textContent = '再点一次确认清除';
-    toast('再次点击「再点一次确认清除」才会真正清除已保存的 Webhook 地址', 'info');
+    btn.textContent = '再点一次';
+    toast('再次点击才会清除已保存的' + (key === 'special' ? '特殊渠道' : '统一渠道') + ' URL', 'info');
     setTimeout(function () {
-      if (btn.textContent === '再点一次确认清除') { btn.textContent = original; state.clearArm = 0; }
+      if (btn.textContent === '再点一次') { btn.textContent = original; state.clearArm = 0; state.clearArmKey = ''; }
     }, 4000);
   }
 
-  function clearWebhook(btn) {
+  function clearWebhook(btn, key) {
     btn.disabled = true;
-    api('settings', { method: 'POST', body: { clear_webhook: true } }).then(function (res) {
+    var body = key === 'special' ? { clear_special_webhook: true } : { clear_webhook: true };
+    api('settings', { method: 'POST', body: body }).then(function (res) {
       state.data.settings = res.settings;
       state.settingsDirty = false;
-      toast('已清除 Webhook 地址', 'ok');
+      toast(key === 'special' ? '已清除特殊渠道 URL' : '已清除统一渠道 URL', 'ok');
       loadTab('settings', true);
       loadTab('notify', true);
       loadTab('free', true);
@@ -980,9 +1106,11 @@
     run_times: 'set-run-times',
     retry_cooldown_min: 'set-retry',
     notify_cooldown_hours: 'set-notify-cooldown',
+    heartbeat_interval_min: 'set-heartbeat-interval',
     claim_timeout: 'set-claim-timeout',
     page_timeout: 'set-page-timeout',
-    webhook_url: 'set-webhook'
+    webhook_url: 'set-webhook',
+    webhook_special_url: 'set-webhook-special'
   };
 
   function showFieldErrors(errors) {
@@ -1011,13 +1139,22 @@
       run_times: ($('#set-run-times') || {}).value || '',
       retry_cooldown_min: readNumber('set-retry'),
       notify_cooldown_hours: readNumber('set-notify-cooldown'),
+      heartbeat_interval_min: readNumber('set-heartbeat-interval'),
       claim_timeout: readNumber('set-claim-timeout'),
       page_timeout: readNumber('set-page-timeout'),
       notify_success: isOn('set-notify-success'),
+      notify_failure: isOn('set-notify-failure'),
+      notify_login_lost: isOn('set-notify-login-lost'),
+      notify_unreachable: isOn('set-notify-unreachable'),
+      notify_special_login_lost: isOn('set-notify-special-login-lost'),
+      notify_special_unreachable: isOn('set-notify-special-unreachable'),
+      heartbeat_enabled: isOn('set-heartbeat-enabled'),
       dry_run: isOn('set-dry-run')
     };
     var hook = $('#set-webhook');
     if (hook && hook.value.trim()) payload.webhook_url = hook.value.trim();
+    var hookSpecial = $('#set-webhook-special');
+    if (hookSpecial && hookSpecial.value.trim()) payload.webhook_special_url = hookSpecial.value.trim();
     btn.disabled = true;
     api('settings', { method: 'POST', body: payload }).then(function (res) {
       state.data.settings = res.settings;
@@ -1061,7 +1198,132 @@
     }
   }
 
-  function init() {
+  // ----- 飞牛宿主凭证 / 独立窗口引导 -----
+  // 进入页面先尝试从浏览器获取 token：飞牛 Web 弹窗内通过官方 @trimjs/web-app 桥
+  // （getSessionCredentials）向飞牛宿主申请会话凭证；独立窗口 / 普通浏览器没有宿主桥，
+  // 取不到就提示用户如何在浏览器中操作（见 showBrowserBanner / showGate）。
+  function tryHostCredentials() {
+    if (!isEmbedded()) return Promise.resolve(null);
+    return import(BASE + 'trim-web-app.js').then(function (mod) {
+      var TrimApp = mod.TrimApp || mod.default;
+      var app = new TrimApp({ appName: 'epic-claimer' });
+      return app.initPromise.then(function () {
+        if (app.isStandaloneWeb) return null;
+        return app.getSessionCredentials().then(function (res) {
+          var data = (res && res.data && typeof res.data === 'object') ? res.data : res;
+          var tok = data && (data.token || data.secret) || '';
+          return tok ? String(tok) : null;
+        });
+      });
+    }).catch(function () { return null; });
+  }
+
+  function fetchAuthStatus() {
+    var headers = { 'Accept': 'application/json' };
+    if (state.apiToken) headers['X-Epic-Token'] = state.apiToken;
+    return fetch(BASE + 'api/auth/status', { headers: headers }).then(function (r) { return r.json(); });
+  }
+
+  function showGate(message) {
+    var gate = $('#bootstrap-gate');
+    if (!gate) return;
+    clear(gate);
+    var input = el('input', {
+      class: 'field', id: 'gate-token', type: 'password', placeholder: '粘贴访问令牌（只保存在本浏览器）',
+      autocomplete: 'off', spellcheck: 'false'
+    });
+    var err = el('p', { class: 'gate-error', text: message || '' });
+    var hintPath = (state.auth && state.auth.token_file_hint) || '';
+    function submit() {
+      var tok = input.value.trim();
+      if (!tok) { err.textContent = '请先粘贴访问令牌'; input.focus(); return; }
+      saveToken(tok);
+      fetchAuthStatus().then(function (st) {
+        state.auth = st;
+        if (st.auth_required && !st.authenticated) {
+          err.textContent = '访问令牌不正确，请核对 NAS 上的令牌文件后重试';
+          return;
+        }
+        try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { /* ignore */ }
+        startApp();
+      }).catch(function () { err.textContent = '无法连接应用服务，请稍后再试'; });
+    }
+    var card = el('section', { class: 'gate-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': '需要访问令牌或从飞牛打开' },
+      el('h1', { class: 'gate-title', text: '请在飞牛中打开，或填写访问令牌' }),
+      el('p', { class: 'gate-sub', text: '本应用默认只监听本机与飞牛桌面网关（app.sock），由飞牛统一校验登录态。当前浏览器没有携带飞牛登录凭证，也没有拿到应用访问令牌。' }),
+      el('ol', { class: 'gate-steps' },
+        el('li', {}, el('strong', { text: '飞牛 Web 弹窗（推荐）：' }), '在飞牛桌面点击「Epic 免费游戏」图标，应用会在飞牛 Web 弹窗里打开，自动复用登录态，无需任何配置。'),
+        el('li', {}, el('strong', { text: '独立窗口 / 普通浏览器：' }), '先在同一浏览器登录飞牛 NAS（打开飞牛 Web 首页），再点击应用右上角「独立窗口」按钮。'),
+        el('li', {}, el('strong', { text: '直接访问 39393 端口：' }), '在 NAS 查看 ', el('code', { text: hintPath || 'web-access-token.txt' }),
+          '（或 epic-claimer.env 里的 WEB_ACCESS_TOKEN），把令牌粘贴到下方；也可以在地址后加 ', el('code', { text: '?token=令牌' }), '。')
+      ),
+      el('div', { class: 'gate-form' },
+        el('label', { class: 'form-label', for: 'gate-token' }, el('span', { text: '访问令牌' })),
+        input, err,
+        el('div', { class: 'gate-actions' },
+          el('button', { type: 'button', class: 'btn btn--prominent', onclick: submit }, '保存并进入'),
+          el('button', { type: 'button', class: 'btn btn--tinted', onclick: function () { boot(); } }, '重新检测'),
+          el('button', { type: 'button', class: 'btn btn--plain', onclick: openStandalone }, icon('external'), '独立窗口打开')
+        )
+      )
+    );
+    gate.appendChild(card);
+    gate.hidden = false;
+    input.addEventListener('keydown', function (e) { if (e.key === 'Enter') submit(); });
+  }
+
+  function showBrowserBanner() {
+    var box = $('#browser-banner');
+    if (!box) return;
+    if (state.hostToken || state.browserHintDismissed) { box.hidden = true; return; }
+    clear(box);
+    box.appendChild(icon('info'));
+    box.appendChild(el('div', { class: 'browser-banner-main' },
+      el('span', { class: 'browser-banner-title', text: '未获取到飞牛宿主登录凭证' }),
+      el('span', { class: 'browser-banner-sub', text: '已先尝试从浏览器获取 token，但当前窗口没有飞牛宿主桥（独立窗口、普通浏览器或飞牛版本不支持）。如页面数据加载失败，请先在同一浏览器登录飞牛 NAS，再点右上角「独立窗口」；推荐从飞牛桌面图标（Web 弹窗）打开。' })
+    ));
+    box.appendChild(el('div', { class: 'browser-banner-actions' },
+      el('button', { type: 'button', class: 'btn btn--tinted', onclick: openStandalone }, '独立窗口'),
+      el('button', { type: 'button', class: 'btn btn--plain', onclick: function () {
+        state.browserHintDismissed = true;
+        try { sessionStorage.setItem(HINT_KEY, '1'); } catch (e) { /* ignore */ }
+        box.hidden = true;
+      } }, '我知道了')
+    ));
+    box.hidden = false;
+  }
+
+  function startApp() {
+    var gate = $('#bootstrap-gate');
+    if (gate) gate.hidden = true;
+    showBrowserBanner();
+    initApp();
+  }
+
+  function boot() {
+    state.embedded = isEmbedded();
+    try { state.browserHintDismissed = sessionStorage.getItem(HINT_KEY) === '1'; } catch (e) { state.browserHintDismissed = false; }
+    var qt = urlToken();
+    if (qt) saveToken(qt);
+    if (!state.apiToken) state.apiToken = storedToken();
+    tryHostCredentials().then(function (tok) {
+      state.hostToken = tok || '';
+      return fetchAuthStatus().catch(function () { return { auth_required: false, authenticated: true }; });
+    }).then(function (st) {
+      state.auth = st || {};
+      if (state.auth.auth_required && !state.auth.authenticated) {
+        showGate(urlToken() ? '地址里的令牌无效或已过期，请重新填写' : '');
+        return;
+      }
+      if (qt) { try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { /* ignore */ } }
+      startApp();
+    }).catch(function () { showGate('初始化失败，请刷新页面重试'); });
+  }
+
+  var appStarted = false;
+  function initApp() {
+    if (appStarted) return;
+    appStarted = true;
     document.addEventListener('click', function (e) {
       var btn = e.target.closest ? e.target.closest('[data-tab]') : null;
       if (btn) switchTab(btn.dataset.tab, false);
@@ -1076,6 +1338,6 @@
     setInterval(tickCountdown, TICK_MS);
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
-  else init();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
 })();
