@@ -12,11 +12,11 @@
       },
       {
         "type": "tips",
-        "helpText": "失败通知配置：在数据目录编辑 <b>epic-claimer.env</b>，把 Webhook Hub 会话的静态接收 URL 填到 <b>WEBHOOK_URL</b>（可用仓库里 <b>scripts/setup_webhook_hub.py</b> 一键创建会话与「Epic 领取失败提醒」任务）。配置与日志位置：<b>/var/apps/epic-claimer/var/</b>（配置 epic-claimer.env、状态 state.json、日志 logs/claimer.log）。"
+        "helpText": "通知配置：装好后直接打开图形界面，在「设置 → 统一通知渠道」粘贴 Webhook Hub 会话接收 URL 即可（也可在数据目录 <b>epic-claimer.env</b> 编辑 <b>WEBHOOK_URL</b> / <b>WEBHOOK_SPECIAL_URL</b>；仓库里 <b>scripts/setup_webhook_hub.py</b> 可一键创建会话与「领取结果」「登录丢失与无法访问」「心跳监测」三条任务）。配置与日志位置：<b>/var/apps/epic-claimer/var/</b>（配置 epic-claimer.env、状态 state.json、日志 logs/claimer.log）。"
       },
       {
         "type": "tips",
-        "helpText": "图形化管理界面：装好后在飞牛桌面点击 <b>Epic 免费游戏</b> 图标即可打开，界面里可以查看当前限免与是否领取、免费时间倒计时、历史免费游戏与领取记录、通知记录与运行日志，并可直接「立即领取」、发送测试通知、在「设置」里在线修改定时时间与 Webhook 地址（无需手动编辑配置）。同一局域网 / Tailscale 下也可访问 <b>http://&lt;NAS 地址&gt;:39393/</b>（默认只监听 127.0.0.1，需在 epic-claimer.env 里加 WEB_HOST=0.0.0.0 并重启应用）。"
+        "helpText": "图形化管理界面：装好后在飞牛桌面点击 <b>Epic 免费游戏</b> 图标即可在飞牛 Web 弹窗中打开（接入飞牛统一网关，只走 Unix Socket，不占用任何 TCP 端口，登录态由飞牛统一校验，无需访问令牌或改端口配置）；界面工具栏「独立页面」可在浏览器新标签页独立打开并复用飞牛登录态。界面里可以查看当前限免与是否领取、免费时间倒计时、历史免费游戏与领取记录、通知记录与运行日志，并可直接「立即领取」、按事件发送测试通知、在「设置」里在线修改定时时间、通知渠道与事件开关（无需手动编辑配置）。"
       }
     ]
   }

@@ -4,15 +4,14 @@
 epic-claimer 内嵌 Web 管理界面服务（纯 Python 标准库 http.server）。
 
 - 与领取守护进程同进程运行（daemon_loop 里 start_servers(...)）；也可用 `epic-claimer.py --web` 单独预览界面。
-- 同时监听 TCP（默认 127.0.0.1:39393，可用 WEB_HOST / WEB_PORT 覆盖）与 fnOS 桌面网关使用的 unix socket
-  （${TRIM_APPDEST}/app.sock、${TRIM_PKGVAR}/app.sock，可用 WEB_SOCKETS 覆盖），支持 fnOS 反向代理前缀
-  /app/epic-claimer。
+- 通过飞牛统一网关访问：默认只监听 unix socket（${TRIM_APPDEST}/app.sock、${TRIM_PKGVAR}/app.sock，可用
+  WEB_SOCKETS 覆盖），不占用任何 TCP 端口，登录态由飞牛统一校验，应用自身不需要访问令牌；支持反向代理前缀
+  /app/epic-claimer。仅 WEB_TCP=1（或 `--web` 本地预览）时才额外监听 TCP，用于开发调试。
 - 只提供只读状态接口 + 3 个受限写接口：立即领取（排队给守护进程）、发送测试通知（写一条记录）、保存设置
   （只允许白名单键写回 epic-claimer.env）。
 """
 
 import atexit
-import hmac
 import json
 import os
 import socket
@@ -37,10 +36,8 @@ STATIC_TYPES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
-    "/trim-web-app.js": ("trim-web-app.js", "application/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
-LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 TESTABLE_EVENTS = ("test", "claim_success", "claim_failed", "login_lost", "unreachable", "heartbeat")
 STATUS_TEXT = {
     "pending": "待领取",
@@ -177,35 +174,6 @@ class WebContext:
         self.state_path = os.path.join(cfg.data_dir, "state.json")
         self.lock = threading.Lock()
         self.live_cache = {"ts": 0.0, "current": [], "upcoming": [], "error": "", "ok": False}
-        # 直接监听非回环地址（如 WEB_HOST=0.0.0.0）且请求不是来自本机/飞牛网关时，需要访问令牌
-        self.tcp_bind_non_loopback = (cfg.get("WEB_HOST") or "127.0.0.1").strip() not in LOOPBACK_HOSTS
-        self.access_token = (cfg.get("WEB_ACCESS_TOKEN") or "").strip()
-        self.token_file = os.path.join(cfg.data_dir, "web-access-token.txt")
-        if self.tcp_bind_non_loopback and not self.access_token:
-            self.access_token = self._load_or_create_token()
-            log(f"Web 界面以非回环地址对外监听：已启用访问令牌（明文见 {self.token_file}，也可在 epic-claimer.env 配置 WEB_ACCESS_TOKEN）")
-
-    def _load_or_create_token(self):
-        try:
-            with open(self.token_file, "r", encoding="utf-8") as fh:
-                tok = fh.read().strip()
-            if tok:
-                return tok
-        except OSError:
-            pass
-        import secrets
-        tok = secrets.token_urlsafe(24)
-        try:
-            os.makedirs(os.path.dirname(self.token_file), exist_ok=True)
-            with open(self.token_file, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(tok + "\n")
-            try:
-                os.chmod(self.token_file, 0o600)
-            except OSError:
-                pass
-        except OSError:
-            pass
-        return tok
 
     # ---- 数据读取 ----
     def load_state(self):
@@ -571,17 +539,7 @@ class WebContext:
             "message": "心跳已发送，可到 Webhook Hub「消息」里确认" if ok else "心跳发送失败：请检查统一渠道 URL 与 Webhook Hub 状态",
         }
 
-    def auth_status(self, authenticated=False):
-        return {
-            "ok": True,
-            "app": {"name": self.epic.APP_NAME, "version": self.epic.APP_VERSION},
-            "auth_required": False,   # 由 Handler 按请求来源覆盖
-            "authenticated": bool(authenticated),
-            "host_bridge": True,
-        }
-
-
-# ---------------------------------------------------------------------------
+    # ---------------------------------------------------------------------------
 # HTTP 服务
 # ---------------------------------------------------------------------------
 class _TCPServer(ThreadingHTTPServer):
@@ -660,36 +618,6 @@ def make_handler(ctx):
                 raise ValueError("请求体应为 JSON 对象")
             return data
 
-        def _auth_required(self):
-            # 只有「直接监听非回环地址 + 来自非本机的 TCP 请求」才需要访问令牌；
-            # 飞牛桌面网关（unix socket）与本机回环访问由飞牛登录态 / 本机权限保护。
-            if not ctx.tcp_bind_non_loopback:
-                return False
-            if not isinstance(self.server, _TCPServer):
-                return False
-            try:
-                peer = self.client_address[0]
-            except Exception:  # noqa: BLE001
-                return False
-            return peer not in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
-
-        def _request_token(self, qs):
-            tok = (self.headers.get("X-Epic-Token") or "").strip()
-            if tok:
-                return tok
-            auth = (self.headers.get("Authorization") or "").strip()
-            if auth.lower().startswith("bearer "):
-                return auth[7:].strip()
-            return ((qs.get("token") or [""])[0] or "").strip()
-
-        def _auth_ok(self, qs):
-            if not self._auth_required():
-                return True
-            tok = self._request_token(qs)
-            if not tok or not ctx.access_token:
-                return False
-            return hmac.compare_digest(tok, ctx.access_token)
-
         def _route(self, method, head_only=False):
             parsed = urlparse(self.path)
             path = parsed.path
@@ -707,16 +635,6 @@ def make_handler(ctx):
                         return self._serve_static(*STATIC_TYPES[path], head_only=head_only)
                     if path == "/api/health":
                         return self._json(200, {"ok": True, "app": ctx.epic.APP_NAME, "version": ctx.epic.APP_VERSION})
-                    if path == "/api/auth/status":
-                        required = self._auth_required()
-                        ok = self._auth_ok(qs)
-                        body = ctx.auth_status(authenticated=ok)
-                        body["auth_required"] = required
-                        body["token_file_hint"] = ctx.token_file if required else ""
-                        return self._json(200, body)
-                    if not self._auth_ok(qs):
-                        return self._json(401, {"ok": False, "error": "auth_required", "auth_required": True,
-                                                "message": "未获取到访问令牌，请按页面提示从飞牛桌面打开或填写访问令牌"})
                     if path == "/api/overview":
                         return self._json(200, ctx.api_overview())
                     if path == "/api/history/free":
@@ -731,10 +649,6 @@ def make_handler(ctx):
                         return self._json(200, ctx.api_settings_get())
                     return self._json(404, {"ok": False, "error": "not found", "path": path})
                 if method == "POST":
-                    # 访问令牌也可以放在请求体里（页面保存令牌后统一走 Header / query；这里仅放行 POST 携带 ?token=）
-                    if not self._auth_ok(qs):
-                        return self._json(401, {"ok": False, "error": "auth_required", "auth_required": True,
-                                                "message": "未获取到访问令牌，请按页面提示从飞牛桌面打开或填写访问令牌"})
                     body = self._read_body()
                     if path == "/api/actions/run-now":
                         code, payload = ctx.api_action_run_now(body)
@@ -829,24 +743,31 @@ class WebServers:
                 pass
 
 
-def start_servers(epic, cfg, log, runner=None, host=None, port=None, bind_sockets=True):
+def start_servers(epic, cfg, log, runner=None, host=None, port=None, bind_sockets=True, tcp=None):
     ctx = WebContext(epic, cfg, log, runner)
     handler = make_handler(ctx)
     res = WebServers()
     res.log = log
-    host = (host or (cfg.get("WEB_HOST") or "127.0.0.1")).strip()
-    if port is None:
-        port = cfg.int("WEB_PORT", 0) or int(os.environ.get("TRIM_SERVICE_PORT") or DEFAULT_WEB_PORT)
-    port = int(port)
-    try:
-        tcp = _TCPServer((host, port), handler)
-        th = threading.Thread(target=tcp.serve_forever, kwargs={"poll_interval": 0.3}, name="epic-claimer-web", daemon=True)
-        th.start()
-        res.tcp = tcp
-        res.urls.append(f"http://{host}:{port}/")
-        log(f"Web 管理界面已监听 http://{host}:{port}/")
-    except OSError as exc:
-        log(f"Web 管理界面无法监听 {host}:{port}: {exc}", "WARN")
+    # 默认只监听飞牛统一网关的 unix socket（不占用任何 TCP 端口）；
+    # 只有显式传 tcp=True（WEB_TCP=1）或 `--web` 本地预览显式给了 host/port 时才额外监听 TCP。
+    if tcp is None:
+        tcp = bool(host) or bool(port) or cfg.bool("WEB_TCP")
+    if tcp:
+        host = (host or (cfg.get("WEB_HOST") or "127.0.0.1")).strip()
+        if port is None:
+            port = cfg.int("WEB_PORT", 0) or int(os.environ.get("TRIM_SERVICE_PORT") or DEFAULT_WEB_PORT)
+        port = int(port)
+        try:
+            tcp_srv = _TCPServer((host, port), handler)
+            th = threading.Thread(target=tcp_srv.serve_forever, kwargs={"poll_interval": 0.3}, name="epic-claimer-web", daemon=True)
+            th.start()
+            res.tcp = tcp_srv
+            res.urls.append(f"http://{host}:{port}/")
+            log(f"Web 管理界面已监听 http://{host}:{port}/（WEB_TCP=1）")
+        except OSError as exc:
+            log(f"Web 管理界面无法监听 {host}:{port}: {exc}", "WARN")
+    else:
+        log(f"Web 管理界面不监听 TCP 端口，仅通过飞牛统一网关访问：{PREFIXES[0]}（unix socket）")
     if bind_sockets and _UnixServer is None:
         log("当前平台不支持 unix socket，跳过 fnOS 桌面网关 socket 监听", "WARN")
     if bind_sockets and _UnixServer is not None:
@@ -867,6 +788,6 @@ def start_servers(epic, cfg, log, runner=None, host=None, port=None, bind_socket
             except Exception as exc:  # noqa: BLE001
                 log(f"Web 管理界面无法监听 unix socket {sp}: {exc}", "WARN")
     if res.tcp is None and not res.unix:
-        raise RuntimeError("Web 管理界面没有可用的监听地址（TCP 与 unix socket 均失败）")
+        raise RuntimeError("Web 管理界面没有可用的监听地址（飞牛统一网关 unix socket 创建失败）")
     atexit.register(res.shutdown_all)
     return res

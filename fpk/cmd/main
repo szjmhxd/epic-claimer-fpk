@@ -4,7 +4,8 @@
 set -u
 APP_DIR="${TRIM_APPDEST:-/var/apps/epic-claimer/target}"
 DATA_DIR="${TRIM_PKGVAR:-/var/apps/epic-claimer/var}"
-PORT="${TRIM_SERVICE_PORT:-39393}"
+# 通过飞牛统一网关访问：只监听 Unix Socket（应用目录与 var 目录各放一个 app.sock），不监听任何 TCP 端口
+GATEWAY_PREFIX="/app/epic-claimer"
 # 同时在应用目录和 var 目录下创建 unix socket，兼容 fnOS 桌面网关的两种查找位置
 SOCKET_PATHS="${EPIC_CLAIMER_SOCKETS:-${APP_DIR}/app.sock:${DATA_DIR}/app.sock}"
 LOG_DIR="${DATA_DIR}/logs"
@@ -27,7 +28,8 @@ report_failure() {
     echo "--- 诊断信息 ---"
     echo "应用目录: ${APP_DIR}"
     echo "数据目录: ${DATA_DIR}"
-    echo "监听端口: ${PORT}"
+    echo "统一网关: ${GATEWAY_PREFIX}"
+    echo "Gateway Socket: ${SOCKET_PATHS}"
     echo "系统架构: $(uname -m)"
     echo ""
     echo "--- 最近领取日志（${LOG_FILE}）---"
@@ -80,7 +82,7 @@ start_app() {
     printf '# 详见 README：WEBHOOK_URL 填 Webhook Hub 会话接收 URL（含 Token）\n# WEBHOOK_URL=http://100.100.10.77:8787/hook/epic-claimer/<token>\nRUN_TIMES=09:20,21:20\n' > "${ENV_FILE}" 2>/dev/null || true
     chmod 600 "${ENV_FILE}" 2>/dev/null || true
   fi
-  log "starting ${SCRIPT} with ${py} as $(id -un 2>/dev/null || echo '?') (uid $(id -u)), web port ${PORT}, sockets: ${SOCKET_PATHS}"
+  log "starting ${SCRIPT} with ${py} as $(id -un 2>/dev/null || echo '?') (uid $(id -u)), gateway ${GATEWAY_PREFIX}, sockets: ${SOCKET_PATHS}"
   : >> "${LOG_FILE}" 2>/dev/null
   # 清理上次异常退出遗留的 socket，避免 unix 监听失败
   IFS=':' read -r -a _socks <<< "${SOCKET_PATHS}"
@@ -88,12 +90,11 @@ start_app() {
     mkdir -p "$(dirname "${s}")" 2>/dev/null
     rm -f "${s}" 2>/dev/null
   done
-  # 端口 / 监听地址默认值：WEB_PORT 留空时用 TRIM_SERVICE_PORT（39393），WEB_SOCKETS 留空时在应用目录与 var 目录各建 app.sock。
-  # 注意不在这里导出 WEB_HOST / WEB_PORT / WEB_SOCKETS，避免覆盖用户在 epic-claimer.env 里的设置。
+  # 飞牛统一网关默认走应用目录与 var 目录下的 app.sock（WEB_SOCKETS 留空即可）；不监听任何 TCP 端口。
+  # 注意不在这里导出 WEB_HOST / WEB_PORT / WEB_SOCKETS / WEB_TCP，避免覆盖用户在 epic-claimer.env 里的设置。
   EPIC_CLAIMER_DATA_DIR="${DATA_DIR}" \
     TRIM_APPDEST="${APP_DIR}" \
     TRIM_PKGVAR="${DATA_DIR}" \
-    TRIM_SERVICE_PORT="${PORT}" \
     TZ="${TZ:-Asia/Shanghai}" \
     nohup "${py}" "${SCRIPT}" --daemon >> "${LOG_FILE}" 2>&1 < /dev/null &
   echo $! > "${PID_FILE}"
@@ -107,7 +108,7 @@ start_app() {
     i=$((i + 1))
   done
   rm -f "${PID_FILE}" 2>/dev/null
-  report_failure "Epic 免费游戏领取守护进程启动后立即退出（详见日志，常见原因：数据目录不可写、Python 版本过低、端口 ${PORT} 被占用）。"
+  report_failure "Epic 免费游戏领取守护进程启动后立即退出（详见日志，常见原因：数据目录不可写、Python 版本过低、app.sock 无法创建）。"
   return 1
 }
 

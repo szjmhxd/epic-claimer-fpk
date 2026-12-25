@@ -1,19 +1,19 @@
 # Epic 免费游戏领取（epic-claimer）for 飞牛 fnOS
 
-原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（飞牛桌面 Web 弹窗打开，也可点「独立窗口」在浏览器新标签页打开），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
+原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（与「摄像头回放台」「飞牛小管家」一样接入**飞牛统一网关**：只走 Unix Socket，**不监听任何 TCP 端口、不需要访问令牌**，登录态由飞牛统一校验；桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面」可在浏览器新标签页独立打开），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
 
 > 核心思路：Epic 公开的免费游戏接口拿列表 → 通过 CDP 复用飞牛应用中心「Chrome 浏览器」（fygo-browser）里**已登录的 Epic 会话** → 打开官方 0 元结算页点击「下订单 / Place Order」→ 轮询订单结果 → 失败写日志并发 Webhook Hub 通知。
 
 ## 图形化管理界面
 
-装好后在飞牛桌面点击 **Epic 免费游戏** 图标即可在 **飞牛 Web 弹窗**里打开（桌面网关经 `app.sock` 反代，兼容 `/app/epic-claimer` 前缀）；界面工具栏也有 **独立窗口** 按钮，会在浏览器新标签页打开同一页面（参考 `port-manager` 摄像头工作台的做法）。
+装好后在飞牛桌面点击 **Epic 免费游戏** 图标即可在 **飞牛 Web 弹窗**里打开；界面工具栏也有 **独立页面** 按钮，会在浏览器新标签页打开同一个飞牛网关地址 `/app/epic-claimer/#/…`（复用同一浏览器的飞牛登录态，参考 `xiaomi-camera-viewer` 的「独立页面打开」）。
 
-**登录 / 令牌怎么来（不用再改 `WEB_HOST=0.0.0.0`）**
+**接入方式（为什么不用端口、不用令牌、也不用改 `WEB_HOST`）**
 
-- 进入页面会先加载 vendored 的飞牛宿主 SDK `trim-web-app.js`，调用 `getSessionCredentials()` 尝试从飞牛 Web 宿主获取会话凭证（弹窗内自动生效）。
-- 独立窗口打开时如果拿不到宿主凭证，页面会显示引导：先在浏览器登录飞牛桌面，重试「重新检测」，或从 NAS 上的 `/var/apps/epic-claimer/var/web-access-token.txt`（或配置项 `WEB_ACCESS_TOKEN`）复制访问令牌粘贴进来，也可以直接访问 `http://<NAS 地址>:39393/?token=<令牌>`。
-- 只有非回环监听（如 `WEB_HOST=0.0.0.0`）且请求来自非本机 TCP 时才校验令牌（`X-Epic-Token` / `Authorization: Bearer` / `?token=`）；unix socket（飞牛弹窗网关）与 `127.0.0.1` 免令牌。未配置 `WEB_ACCESS_TOKEN` 时会自动生成随机令牌并写入 `web-access-token.txt`（权限 600）。
-- 飞牛弹窗 → 独立窗口切换由前端 `trim-web-app.js` + `/api/auth/status` 判断，默认零配置可用。
+- 与 `xiaomi-camera-viewer` v1.8.0+ 相同：守护进程只监听飞牛统一网关使用的 Unix Socket（`/var/apps/epic-claimer/target/app.sock` 与 `/var/apps/epic-claimer/var/app.sock`），**默认不监听任何 TCP 端口**（manifest 里也没有 `service_port`），不会与任何服务抢端口。
+- 桌面图标（`fpk/ui/config` 里的 `type: iframe` + `gatewayPrefix: /app/epic-claimer` + `gatewaySocket: app.sock`）和「独立页面」新标签页都走飞牛网关；**登录态由飞牛统一校验**，应用自身没有访问令牌、没有令牌文件，也不需要 `trim-web-app.js` 之类的宿主 SDK。
+- 如果浏览器里没登录飞牛，网关会直接要求先登录飞牛 NAS —— 与其它飞牛应用一致。
+- 应用不提供、也不需要额外密码；如需局域网 / Tailscale 绕过网关直连，可在 `epic-claimer.env` 里显式设置 `WEB_TCP=1`（并自行用防火墙限制来源，仅建议调试用）。
 
 界面按 Apple HIG 设计：系统字体栈、语义色与浅色 / 深色跟随系统、宽屏（≥900px）左侧边栏、窄屏底部标签栏、44px 触控热区，文本对比度经 `apple-design/scripts/contrast.mjs` 校验（浅色 / 深色全部 ≥ 4.5:1），不加载任何外链字体 / 脚本 / 图片。
 
@@ -70,7 +70,7 @@ epic-claimer-fpk/
 ├─ fpk/
 │  ├─ manifest                 appname=epic-claimer，platform=all，checkport=false，ctl_stop=true，desktop_uidir=ui
 │  ├─ config/privilege         run-as: root
-│  ├─ cmd/main                 start / stop / status：拉起 epic-claimer.py --daemon，传入 TRIM_SERVICE_PORT 与 app.sock 路径
+│  ├─ cmd/main                 start / stop / status：拉起 epic-claimer.py --daemon，只走飞牛统一网关 app.sock（不监听 TCP）
 │  ├─ cmd/install_init         安装前检查 root / python3
 │  ├─ cmd/install_callback     建目录、生成默认 epic-claimer.env（不覆盖已有）
 │  ├─ cmd/upgrade_init|callback  升级停旧、补权限
@@ -81,7 +81,7 @@ epic-claimer-fpk/
 │  └─ ICON.PNG / ICON_256.PNG
 ├─ vendor/app/epic-claimer.py  领取核心（免费列表 / CDP 页面操作 / 状态 / Webhook 通知 / 守护）
 ├─ vendor/app/epic_claimer_web.py  内嵌 Web 管理界面服务（HTTP API + 静态资源 + unix socket）
-├─ vendor/app/ui/              管理界面前端（index.html / app.css / app.js / trim-web-app.js / favicon.svg，无外链、无内联脚本）
+├─ vendor/app/ui/              管理界面前端（index.html / app.css / app.js / favicon.svg，无外链、无内联脚本）
 ├─ scripts/build-fpk.mjs       零依赖 fpk 打包脚本（Windows 可跑，沿用 fygo-cdp-forward-fpk 模板）
 ├─ scripts/setup_webhook_hub.py  用 Webhook Hub Agent API 一键建会话 + 三条任务（领取结果 / 登录丢失与无法访问 / 心跳监测）
 ├─ tests/                      单元测试 + Web 接口测试 + CDP 集成测试（本地 Chrome + mock 站点）
@@ -98,7 +98,7 @@ epic-claimer-fpk/
 
 **安装步骤**
 
-1. 把 `dist/epic-claimer_1.2.0_all.fpk` 拷到 NAS。
+1. 把 `dist/epic-claimer_1.2.1_all.fpk` 拷到 NAS。
 2. fnOS 应用中心 → 手动安装 → 选择该 fpk（从 1.0.0 升级会保留配置与状态；升级向导里会尽量保留原有数据）。
 3. 装完自动启动，桌面会出现 **Epic 免费游戏** 图标（点开即图形界面），并在约 15 秒后进行首次自检：正常会直接领取当前免费游戏；若未登录 / CDP 不通，会按失败原因发 Webhook 通知（未配置 `WEBHOOK_URL` 时只写本地日志）。
 
@@ -114,7 +114,7 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --once          # 立即�
 python3 /var/apps/epic-claimer/target/epic-claimer.py --test-webhook  # 给统一渠道发一条测试消息（event=test）
 python3 /var/apps/epic-claimer/target/epic-claimer.py --test-webhook login_lost  # 指定事件测试（claim_success/claim_failed/login_lost/unreachable/heartbeat/test），同时发统一与特殊渠道
 python3 /var/apps/epic-claimer/target/epic-claimer.py --heartbeat     # 立即发一次心跳
-python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1 --web-port 39394 # 只启动界面预览（不领取、不监听 app.sock）
+python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1 --web-port 39394 # 只启动界面预览（不领取、不监听 app.sock；仅调试时开本机 TCP）
 ```
 
 ## 配置（`/var/apps/epic-claimer/var/epic-claimer.env`）
@@ -144,10 +144,10 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | `MAX_CLAIMS_PER_RUN` | `0` | 单次最多尝试领取几个（0 = 不限） |
 | `COUNTRY` / `LOCALE` | `CN` / `zh-CN` | 免费列表区域与语言 |
 | `DAEMON_START_DELAY_SEC` | `15` | 守护进程启动后首次运行前等待秒数 |
-| `WEB_HOST` | `127.0.0.1` | 管理界面 TCP 监听地址；一般**不用改**（飞牛弹窗走 `app.sock`，独立窗口用浏览器访问时再由飞牛宿主取 token）。改 `0.0.0.0` 可局域网 / Tailscale 直连，此时自动启用访问令牌校验（见上方说明） |
-| `WEB_ACCESS_TOKEN` | 空（自动生成） | 访问令牌；留空且 `WEB_HOST` 非回环时自动生成并写入 `web-access-token.txt`（600） |
-| `WEB_PORT` | 空（用 `TRIM_SERVICE_PORT`，即 `39393`） | 管理界面 TCP 端口 |
-| `WEB_SOCKETS` | 空 | 管理界面 unix socket 路径（冒号分隔）；留空自动用 `target/app.sock` 与 `var/app.sock` 两处供飞牛桌面网关反代 |
+| `WEB_TCP` | `0` | 默认不监听任何 TCP 端口，只走飞牛统一网关的 `app.sock`；置 `1` 才额外在 `WEB_HOST:WEB_PORT` 上监听（仅供本机/自建反代调试） |
+| `WEB_HOST` | `127.0.0.1` | 仅 `WEB_TCP=1` 时生效的 TCP 监听地址 |
+| `WEB_PORT` | 空（`WEB_TCP=1` 时用 `TRIM_SERVICE_PORT` 或 `39393`） | 仅 `WEB_TCP=1` 时生效的 TCP 端口 |
+| `WEB_SOCKETS` | 空 | 管理界面 unix socket 路径（冒号分隔）；留空自动用 `target/app.sock` 与 `var/app.sock` 两处供飞牛统一网关反代 |
 
 ## 接入 Webhook Hub（多事件通知 + 心跳）
 
@@ -225,7 +225,6 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | 路径（`/var/apps/epic-claimer/var/`，即 `TRIM_PKGVAR`） | 说明 |
 | --- | --- |
 | `epic-claimer.env` | 配置（600 权限） |
-| `web-access-token.txt` | 非回环监听时自动生成的界面访问令牌（600；`WEB_ACCESS_TOKEN` 为空时生成） |
 | `state.json` | 每个 offer 的状态、领取历史（最近 300 条）、历史免费场次 `offers_seen`（最近 400 条）、通知记录 `notifications`（最近 60 条，含 `event` / `channel` 统一或特殊）、上次运行摘要、手动触发记录、通知冷却记录、心跳状态 `heartbeat`、下次计划/重试时间戳 |
 | `logs/claimer.log` | 运行日志（>2MB 轮转为 `.1`） |
 | `logs/lifecycle.log` | 安装 / 升级 / 启动 / 停止记录 |
@@ -235,7 +234,7 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 
 - 不保存 Epic 账号、密码、Cookie、Token；CDP 只用于在同源页面上下文里读 DOM 与模拟鼠标点击。
 - `WEBHOOK_URL` / `WEBHOOK_SPECIAL_URL` 含接收 Token：只写在权限 600 的 `epic-claimer.env`（以及 `data/` 下 gitignored 的本地草稿），日志与界面里一律脱敏（`mask_secret`）；界面只显示域名前缀与尾号。
-- 管理界面鉴权：飞牛弹窗经 `app.sock`（unix socket）与 `127.0.0.1` 访问免令牌，页面启动时通过 `trim-web-app.js` 向飞牛宿主申请会话凭证；当 `WEB_HOST` 为非回环地址且请求来自其他主机时，所有 `/api/*`（除 `/api/health`、`/api/auth/status` 与静态资源）必须携带 `X-Epic-Token` / `Authorization: Bearer` / `?token=`，令牌来自 `WEB_ACCESS_TOKEN`，未配置则自动生成随机令牌并写入 `var/web-access-token.txt`（600）。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「保存白名单设置项」，保存时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
+- 管理界面鉴权：只监听飞牛统一网关的 Unix Socket（`app.sock`，权限 666 供网关进程连接），**不开放任何 TCP 端口**，登录态由飞牛统一校验，应用不设访问令牌或密码（与 `xiaomi-camera-viewer` 一致）。只有显式开启 `WEB_TCP=1` 调试时才会在 `WEB_HOST:WEB_PORT` 上额外提供 HTTP（请自行限制来源）。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「保存白名单设置项」，保存时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
 - 不向任何第三方上报数据；只访问 Epic 官方域名（界面卡片封面图直连 Epic CDN）、本机 CDP 与你配置的 Webhook Hub。
 - 自动化领取处于 Epic 服务条款的灰色地带，存在风控 / 封号理论风险，请自行评估（建议用不常用的小号先试）。
 
@@ -249,7 +248,7 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 ## 开发与测试
 
 ```powershell
-# 单元测试（纯函数 / 状态 / 多事件通知与特殊渠道 / 心跳 / 配置 / 调度 / Webhook Hub 配置脚本 / Web 管理界面接口与令牌）
+# 单元测试（纯函数 / 状态 / 多事件通知与特殊渠道 / 心跳 / 配置 / 调度 / Webhook Hub 配置脚本 / Web 管理界面统一网关模式）
 python -m unittest tests.test_epic_claimer tests.test_setup_webhook_hub tests.test_web -v
 
 # CDP 集成测试：需要本机 Chrome（自动 headless 启动）；无 Chrome 时自动跳过，可用 CHROME_PATH 指定

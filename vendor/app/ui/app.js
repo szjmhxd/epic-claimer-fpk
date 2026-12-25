@@ -61,17 +61,11 @@
     test: '测试通知'
   };
 
-  var TOKEN_KEY = 'epic-claimer.token';
-  var HINT_KEY = 'epic-claimer.browser-hint-dismissed';
   var TABS = ['free', 'history', 'notify', 'settings'];
 
   var state = {
     tab: 'free',
-    apiToken: '',
-    hostToken: '',
     embedded: false,
-    auth: null,
-    browserHintDismissed: false,
     testEvent: 'test',
     data: {
       overview: null,
@@ -140,39 +134,24 @@
     });
   }
 
-  function storedToken() {
-    try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
-  }
-
-  function saveToken(tok) {
-    state.apiToken = tok || '';
-    try {
-      if (tok) localStorage.setItem(TOKEN_KEY, tok);
-      else localStorage.removeItem(TOKEN_KEY);
-    } catch (e) { /* 隐私模式忽略 */ }
-  }
-
-  function urlToken() {
-    try { return new URLSearchParams(location.search).get('token') || ''; } catch (e) { return ''; }
-  }
-
   function isEmbedded() {
     try { return window.parent !== window; } catch (e) { return true; }
   }
 
-  function standaloneUrl() {
-    return location.origin + BASE + (location.hash || '#/' + state.tab);
-  }
-
+  // 独立页面：在新标签页打开当前飞牛统一网关地址（/app/epic-claimer/...），
+  // 飞牛网关会校验同一浏览器的飞牛登录态，所以不需要端口、也不需要应用访问令牌。
   function openStandalone() {
-    var url = standaloneUrl();
-    var w = window.open(url, '_blank', 'noopener');
-    if (!w) toast('浏览器拦截了新窗口：请允许本站弹出窗口，或手动复制地址在新标签页打开', 'bad', 6000);
+    var a = document.createElement('a');
+    a.href = location.href;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   }
 
   function api(path, options) {
     var opts = Object.assign({ method: 'GET', headers: { 'Accept': 'application/json' } }, options || {});
-    if (state.apiToken) opts.headers = Object.assign({ 'X-Epic-Token': state.apiToken }, opts.headers);
     if (opts.body !== undefined && typeof opts.body !== 'string') {
       opts.body = JSON.stringify(opts.body);
       opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers);
@@ -383,20 +362,20 @@
       foot.appendChild(el('strong', { text: '下次自动检查' }));
       foot.appendChild(el('span', { text: whenText(sch.next_run_at) }));
       if (o.config && o.config.run_times) foot.appendChild(el('span', { text: ' · 每日 ' + o.config.run_times.join('、') }));
-      foot.appendChild(el('div', { class: 'mode-note' }, icon(state.hostToken ? 'checkCircle' : 'external'),
-        el('span', { text: state.hostToken ? '飞牛 Web 弹窗 · 已获取宿主凭证' : '独立窗口 / 浏览器访问' })));
+      foot.appendChild(el('div', { class: 'mode-note' }, icon('checkCircle'),
+        el('span', { text: state.embedded ? '飞牛 Web 弹窗 · 统一网关' : '独立页面 · 飞牛统一网关' })));
     } else {
       foot.appendChild(el('span', { text: '正在读取计划…' }));
     }
 
-    // 工具栏：任何页签都可以「独立窗口打开」（新标签页直接打开同一个飞牛网关地址）
+    // 工具栏：任何页签都可以「独立页面」在新标签页打开同一个飞牛网关地址（复用飞牛登录态）
     var actions = $('#toolbar-actions');
     clear(actions);
     actions.appendChild(el('button', {
       type: 'button', class: 'btn btn--tinted btn--compact',
-      title: state.embedded ? '在新标签页中独立打开（飞牛登录态自动复用）' : '在新标签页中重新打开本页面',
-      'aria-label': '独立窗口打开', onclick: openStandalone
-    }, icon('external'), el('span', { class: 'btn-label', text: '独立窗口' })));
+      title: '在新标签页独立打开本页面（飞牛登录态自动复用）',
+      'aria-label': '独立页面打开', onclick: openStandalone
+    }, icon('external'), el('span', { class: 'btn-label', text: '独立页面' })));
     if (tab === 'free') {
       var busy = o && o.daemon && (o.daemon.run_state === 'running' || o.daemon.run_state === 'queued');
       var preview = o && o.daemon && o.daemon.active === false;
@@ -1198,132 +1177,14 @@
     }
   }
 
-  // ----- 飞牛宿主凭证 / 独立窗口引导 -----
-  // 进入页面先尝试从浏览器获取 token：飞牛 Web 弹窗内通过官方 @trimjs/web-app 桥
-  // （getSessionCredentials）向飞牛宿主申请会话凭证；独立窗口 / 普通浏览器没有宿主桥，
-  // 取不到就提示用户如何在浏览器中操作（见 showBrowserBanner / showGate）。
-  function tryHostCredentials() {
-    if (!isEmbedded()) return Promise.resolve(null);
-    return import(BASE + 'trim-web-app.js').then(function (mod) {
-      var TrimApp = mod.TrimApp || mod.default;
-      var app = new TrimApp({ appName: 'epic-claimer' });
-      return app.initPromise.then(function () {
-        if (app.isStandaloneWeb) return null;
-        return app.getSessionCredentials().then(function (res) {
-          var data = (res && res.data && typeof res.data === 'object') ? res.data : res;
-          var tok = data && (data.token || data.secret) || '';
-          return tok ? String(tok) : null;
-        });
-      });
-    }).catch(function () { return null; });
-  }
-
-  function fetchAuthStatus() {
-    var headers = { 'Accept': 'application/json' };
-    if (state.apiToken) headers['X-Epic-Token'] = state.apiToken;
-    return fetch(BASE + 'api/auth/status', { headers: headers }).then(function (r) { return r.json(); });
-  }
-
-  function showGate(message) {
-    var gate = $('#bootstrap-gate');
-    if (!gate) return;
-    clear(gate);
-    var input = el('input', {
-      class: 'field', id: 'gate-token', type: 'password', placeholder: '粘贴访问令牌（只保存在本浏览器）',
-      autocomplete: 'off', spellcheck: 'false'
-    });
-    var err = el('p', { class: 'gate-error', text: message || '' });
-    var hintPath = (state.auth && state.auth.token_file_hint) || '';
-    function submit() {
-      var tok = input.value.trim();
-      if (!tok) { err.textContent = '请先粘贴访问令牌'; input.focus(); return; }
-      saveToken(tok);
-      fetchAuthStatus().then(function (st) {
-        state.auth = st;
-        if (st.auth_required && !st.authenticated) {
-          err.textContent = '访问令牌不正确，请核对 NAS 上的令牌文件后重试';
-          return;
-        }
-        try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { /* ignore */ }
-        startApp();
-      }).catch(function () { err.textContent = '无法连接应用服务，请稍后再试'; });
-    }
-    var card = el('section', { class: 'gate-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': '需要访问令牌或从飞牛打开' },
-      el('h1', { class: 'gate-title', text: '请在飞牛中打开，或填写访问令牌' }),
-      el('p', { class: 'gate-sub', text: '本应用默认只监听本机与飞牛桌面网关（app.sock），由飞牛统一校验登录态。当前浏览器没有携带飞牛登录凭证，也没有拿到应用访问令牌。' }),
-      el('ol', { class: 'gate-steps' },
-        el('li', {}, el('strong', { text: '飞牛 Web 弹窗（推荐）：' }), '在飞牛桌面点击「Epic 免费游戏」图标，应用会在飞牛 Web 弹窗里打开，自动复用登录态，无需任何配置。'),
-        el('li', {}, el('strong', { text: '独立窗口 / 普通浏览器：' }), '先在同一浏览器登录飞牛 NAS（打开飞牛 Web 首页），再点击应用右上角「独立窗口」按钮。'),
-        el('li', {}, el('strong', { text: '直接访问 39393 端口：' }), '在 NAS 查看 ', el('code', { text: hintPath || 'web-access-token.txt' }),
-          '（或 epic-claimer.env 里的 WEB_ACCESS_TOKEN），把令牌粘贴到下方；也可以在地址后加 ', el('code', { text: '?token=令牌' }), '。')
-      ),
-      el('div', { class: 'gate-form' },
-        el('label', { class: 'form-label', for: 'gate-token' }, el('span', { text: '访问令牌' })),
-        input, err,
-        el('div', { class: 'gate-actions' },
-          el('button', { type: 'button', class: 'btn btn--prominent', onclick: submit }, '保存并进入'),
-          el('button', { type: 'button', class: 'btn btn--tinted', onclick: function () { boot(); } }, '重新检测'),
-          el('button', { type: 'button', class: 'btn btn--plain', onclick: openStandalone }, icon('external'), '独立窗口打开')
-        )
-      )
-    );
-    gate.appendChild(card);
-    gate.hidden = false;
-    input.addEventListener('keydown', function (e) { if (e.key === 'Enter') submit(); });
-  }
-
-  function showBrowserBanner() {
-    var box = $('#browser-banner');
-    if (!box) return;
-    if (state.hostToken || state.browserHintDismissed) { box.hidden = true; return; }
-    clear(box);
-    box.appendChild(icon('info'));
-    box.appendChild(el('div', { class: 'browser-banner-main' },
-      el('span', { class: 'browser-banner-title', text: '未获取到飞牛宿主登录凭证' }),
-      el('span', { class: 'browser-banner-sub', text: '已先尝试从浏览器获取 token，但当前窗口没有飞牛宿主桥（独立窗口、普通浏览器或飞牛版本不支持）。如页面数据加载失败，请先在同一浏览器登录飞牛 NAS，再点右上角「独立窗口」；推荐从飞牛桌面图标（Web 弹窗）打开。' })
-    ));
-    box.appendChild(el('div', { class: 'browser-banner-actions' },
-      el('button', { type: 'button', class: 'btn btn--tinted', onclick: openStandalone }, '独立窗口'),
-      el('button', { type: 'button', class: 'btn btn--plain', onclick: function () {
-        state.browserHintDismissed = true;
-        try { sessionStorage.setItem(HINT_KEY, '1'); } catch (e) { /* ignore */ }
-        box.hidden = true;
-      } }, '我知道了')
-    ));
-    box.hidden = false;
-  }
-
-  function startApp() {
-    var gate = $('#bootstrap-gate');
-    if (gate) gate.hidden = true;
-    showBrowserBanner();
-    initApp();
-  }
-
-  function boot() {
-    state.embedded = isEmbedded();
-    try { state.browserHintDismissed = sessionStorage.getItem(HINT_KEY) === '1'; } catch (e) { state.browserHintDismissed = false; }
-    var qt = urlToken();
-    if (qt) saveToken(qt);
-    if (!state.apiToken) state.apiToken = storedToken();
-    tryHostCredentials().then(function (tok) {
-      state.hostToken = tok || '';
-      return fetchAuthStatus().catch(function () { return { auth_required: false, authenticated: true }; });
-    }).then(function (st) {
-      state.auth = st || {};
-      if (state.auth.auth_required && !state.auth.authenticated) {
-        showGate(urlToken() ? '地址里的令牌无效或已过期，请重新填写' : '');
-        return;
-      }
-      if (qt) { try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { /* ignore */ } }
-      startApp();
-    }).catch(function () { showGate('初始化失败，请刷新页面重试'); });
-  }
-
+  // ----- 启动 -----
+  // 飞牛统一网关（Unix Socket）负责校验飞牛登录态，本应用不监听 TCP 端口、不需要访问令牌；
+  // 飞牛桌面图标（Web 弹窗）与工具栏「独立页面」（新标签页）都走同一个 /app/epic-claimer 网关地址。
   var appStarted = false;
   function initApp() {
     if (appStarted) return;
     appStarted = true;
+    state.embedded = isEmbedded();
     document.addEventListener('click', function (e) {
       var btn = e.target.closest ? e.target.closest('[data-tab]') : null;
       if (btn) switchTab(btn.dataset.tab, false);
@@ -1338,6 +1199,6 @@
     setInterval(tickCountdown, TICK_MS);
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
-  else boot();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initApp);
+  else initApp();
 })();

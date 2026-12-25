@@ -213,8 +213,9 @@ DEFAULTS = {
     "HEARTBEAT_INTERVAL_MIN": "5",           # 心跳间隔（分钟）
     "DRY_RUN": "0",                          # 置 1 等价于 --dry-run
     "DAEMON_START_DELAY_SEC": "15",          # 守护进程启动后首次运行前等待秒数
-    "WEB_HOST": "127.0.0.1",                 # 内嵌 Web 管理界面监听地址（0.0.0.0 可局域网/Tailscale 直连）
-    "WEB_PORT": "",                          # 留空则用 TRIM_SERVICE_PORT 或 39393
+    "WEB_TCP": "0",                          # 默认不监听任何 TCP 端口，仅通过飞牛统一网关 unix socket（app.sock）访问；置 1 才额外监听 TCP（仅供调试/自建反代）
+    "WEB_HOST": "127.0.0.1",                 # 仅 WEB_TCP=1 时生效
+    "WEB_PORT": "",                          # 仅 WEB_TCP=1 时生效，留空则用 TRIM_SERVICE_PORT 或 39393
     "WEB_SOCKETS": "",                       # fnOS 桌面网关 unix socket 路径（冒号分隔），留空自动用 app 目录与 var 目录
 }
 
@@ -1635,7 +1636,7 @@ def daemon_loop(cfg, log, runner=None):
     # 启动内嵌 Web 管理界面（失败不影响领取守护）
     try:
         import epic_claimer_web
-        epic_claimer_web.start_servers(sys.modules[__name__], cfg, log, runner)
+        epic_claimer_web.start_servers(sys.modules[__name__], cfg, log, runner, tcp=cfg.bool("WEB_TCP"))
     except Exception as exc:  # noqa: BLE001
         log(f"启动 Web 管理界面失败（继续运行领取守护）: {exc}", "WARN")
 
