@@ -8,10 +8,7 @@
       "gatewayPrefix": "/app/epic-claimer",
       "gatewaySocket": "app.sock",
       "url": "/app/epic-claimer",
-      "allUsers": true,
-      "control": {
-        "accessPerm": "readonly"
-      }
+      "allUsers": true
     }
   }
 }

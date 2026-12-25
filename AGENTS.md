@@ -5,6 +5,7 @@
 - 不依赖 Docker、不打包浏览器；领取核心在 `vendor/app/epic-claimer.py`（纯 Python 3 标准库），仅通过 `127.0.0.1:16002`（fygo-browser CDP 网关，只认 loopback Host 头）驱动飞牛「Chrome 浏览器」。
 - 通知发往 Webhook Hub：`WEBHOOK_URL` 为统一渠道，`WEBHOOK_SPECIAL_URL` 仅用于 `login_lost` / `unreachable`（特殊渠道）；事件类型：`claim_success` / `claim_failed` / `login_lost` / `unreachable` / `heartbeat` / `test`，Webhook Hub 任务用 `field_equals event` 路由、心跳用 `keyword` + `notify_when=unmatched`；`message` 文本保持中文摘要便于阅读与日志搜索。
 - 内嵌 Web 管理界面：`vendor/app/epic_claimer_web.py`（同进程 `start_servers`；默认**只监听**飞牛统一网关的 unix socket `target/app.sock` / `var/app.sock`，**不监听 TCP 端口**，manifest 不含 `service_port`，兼容 `/app/epic-claimer` 前缀；仅 `--web` 本地预览或显式 `WEB_TCP=1` 才开 TCP）。前端在 `vendor/app/ui/`（原生 HTML/CSS/JS，无外链、CSP 禁内联脚本与内联样式）；飞牛统一网关负责校验飞牛登录态，应用不需要访问令牌/密码，也不要再加 `trim-web-app.js` 宿主凭证 SDK。工具栏「独立页面」= 新标签页打开当前网关地址（复用飞牛登录态）。前端改动遵循用户安装的 apple-design skill，并用 `contrast.mjs` 校验对比度、用本机 Chrome headless 截图核验浅色/深色与窄屏。
+- 打包：脚本 `scripts/build-fpk.mjs` 必须把 `fpk/ui/`（含 `ui/config` 与 `ui/images/icon_*.png`）和 `fpk/config/` 放进 `app.tgz`（解压后 `target/ui/config`），fnOS 才会按 `desktop_uidir=ui` 显示「打开」按钮和桌面图标；放在 fpk 外层根目录无效（只会显示「停用」）。manifest 不要写 `service_port` / `checkport`。
 
 ## 常用命令
 - 单测：`python -m unittest tests.test_epic_claimer tests.test_setup_webhook_hub tests.test_web -v`

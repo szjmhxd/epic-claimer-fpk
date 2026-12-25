@@ -68,7 +68,7 @@
 ```
 epic-claimer-fpk/
 ├─ fpk/
-│  ├─ manifest                 appname=epic-claimer，platform=all，checkport=false，ctl_stop=true，desktop_uidir=ui
+│  ├─ manifest                 appname=epic-claimer，platform=all，ctl_stop=true，desktop_uidir=ui（已删 service_port / checkport，不占 TCP 端口）
 │  ├─ config/privilege         run-as: root
 │  ├─ cmd/main                 start / stop / status：拉起 epic-claimer.py --daemon，只走飞牛统一网关 app.sock（不监听 TCP）
 │  ├─ cmd/install_init         安装前检查 root / python3
@@ -76,7 +76,7 @@ epic-claimer-fpk/
 │  ├─ cmd/upgrade_init|callback  升级停旧、补权限
 │  ├─ cmd/uninstall_init|callback  卸载停进程，按向导选择保留/删除数据
 │  ├─ wizard/install|uninstall 安装说明、卸载确认
-│  ├─ ui/config                飞牛桌面图标入口（epic-claimer.main，gatewayPrefix=/app/epic-claimer，gatewaySocket=app.sock）
+│  ├─ ui/config                飞牛桌面图标 / 「打开」按钮入口（epic-claimer.main，gatewayPrefix=/app/epic-claimer，gatewaySocket=app.sock；打包时会放进 app.tgz → target/ui/config，与 xiaomi-camera-viewer 一致）
 │  ├─ ui/images/               桌面图标 icon_64.png / icon_256.png
 │  └─ ICON.PNG / ICON_256.PNG
 ├─ vendor/app/epic-claimer.py  领取核心（免费列表 / CDP 页面操作 / 状态 / Webhook 通知 / 守护）
@@ -260,6 +260,7 @@ node scripts/build-fpk.mjs
 ```
 
 - `cmd/`、`wizard/`、`vendor/app`（含 `vendor/app/ui/*`）必须 LF 换行，打包脚本强制检查。
+- **桌面入口必须在 app.tgz 里**：`fpk/ui/`（`config` + `images/icon_*.png`）会被打进 `app.tgz`，解压后位于 `target/ui/config`，fnOS 才能按 `desktop_uidir=ui` 识别并显示「打开」按钮与桌面图标；放到 fpk 外层包根目录无效（应用中心只会显示「停用」，无法打开，1.2.1 曾踩此坑）。
 - 管理界面前端为原生 HTML / CSS / JS（无构建步骤、无外链资源）；CSP 禁止内联脚本与内联样式，新增样式请写进 `app.css`，动态 `style` 通过 CSSOM 设置。
 - 打包不提交 `dist/`（Release 附件提供 fpk）。
 

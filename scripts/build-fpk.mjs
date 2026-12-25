@@ -4,7 +4,10 @@
  *
  * fpk 本质是一个 tar.gz：
  *   manifest      key=value 清单（含 app.tgz 的 md5）
- *   app.tgz       应用文件（解压到 TRIM_APPDEST，即 /var/apps/<app>/target）
+ *   app.tgz       应用文件（解压到 TRIM_APPDEST，即 /var/apps/<app>/target）；
+ *                 **桌面入口必须是 app.tgz 里的 ui/config（即 target/ui/config），manifest 的
+ *                 desktop_uidir=ui 才能被 fnOS 识别并显示「打开」按钮与桌面图标**（参考 xiaomi-camera-viewer）；
+ *                 同时带上 config/（privilege / resource）
  *   cmd/          生命周期脚本 main / install_* / upgrade_* / uninstall_*
  *   config/       privilege（run-as: root）/ resource
  *   wizard/       安装、卸载向导
@@ -145,12 +148,18 @@ function buildOne(platform, version) {
   fs.mkdirSync(appDir, { recursive: true });
   assertFile(path.join(APP_SRC_DIR, `${APPNAME_FALLBACK}.py`));
   copyDir(APP_SRC_DIR, appDir);
+  // 桌面入口配置与图标：必须解压到 target/ui（fnOS 按 manifest 的 desktop_uidir=ui 在 TRIM_APPDEST 下找 ui/config），
+  // 放在 fpk 外层包根目录不会被识别，应用中心只会显示「停用」而没有「打开」按钮和桌面图标。
+  assertFile(path.join(FPK_DIR, 'ui', 'config'));
+  copyDir(path.join(FPK_DIR, 'ui'), path.join(appDir, 'ui'));
+  // 与旧 fnpack / xiaomi-camera-viewer 产物保持一致：privilege / resource 也放一份进 app.tgz
+  copyDir(path.join(FPK_DIR, 'config'), path.join(appDir, 'config'));
   const appTgz = tarGz(appDir);
   const checksum = crypto.createHash('md5').update(appTgz).digest('hex');
   const pkgDir = path.join(stage, 'package');
   fs.mkdirSync(pkgDir, { recursive: true });
   fs.writeFileSync(path.join(pkgDir, 'app.tgz'), appTgz);
-  for (const dir of ['cmd', 'config', 'wizard', 'ui']) {
+  for (const dir of ['cmd', 'config', 'wizard']) {
     const src = path.join(FPK_DIR, dir);
     assertFile(src);
     copyDir(src, path.join(pkgDir, dir));
