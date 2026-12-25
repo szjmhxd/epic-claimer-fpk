@@ -78,7 +78,7 @@ class MockHub:
                     sess = body["session"]
                     hub.secret_counter += 1
                     token = f"TOKEN{hub.secret_counter:04d}abcdefghijklmnop"
-                    hub.sessions[sess] = {"id": 1, "session": sess, "display_name": body.get("display_name"), "token_masked": "TOKE••••••mnop", "display_fields": body.get("display_fields")}
+                    hub.sessions[sess] = {"id": len(hub.sessions) + 1, "session": sess, "display_name": body.get("display_name"), "token_masked": "TOKE••••••mnop", "display_fields": body.get("display_fields")}
                     url = f"http://127.0.0.1:{hub.port}/hook/{sess}/{token}"
                     return self._json(201, {"ok": True, "session": hub.sessions[sess], "secret": {"token": token, "receive_url": url}})
                 if u.path.startswith("/api/agent/sessions/") and u.path.endswith("/rotate-token"):
@@ -142,51 +142,98 @@ class SetupWebhookHubTests(unittest.TestCase):
         argv = ["--base-url", self.base, "--key", "whk_test_key", *extra]
         return setup.main(argv)
 
-    def test_create_session_and_task_then_write_env(self):
+    def _post_tasks(self):
+        return [b for m, p, b in self.hub.calls if m == "POST" and p == "/api/agent/tasks"]
+
+    def test_create_sessions_tasks_and_write_env(self):
         env_path = os.path.join(self.tmp.name, "epic-claimer.env")
         with open(env_path, "w", encoding="utf-8") as fh:
             fh.write("# demo\nRUN_TIMES=09:20,21:20\nWEBHOOK_URL=\n")
-        rc = self.run_cli("--email-to", "a@example.com", "--smtp-user", "bot@example.com", "--smtp-pass", "s3cret-pass",
-                          "--write-env", env_path, "--test")
+        rc = self.run_cli(
+            "--email-to", "a@example.com", "--smtp-user", "bot@example.com", "--smtp-pass", "s3cret-pass",
+            "--special-session", "epic-claimer-alert", "--special-pushplus-token", "pp-special",
+            "--write-env", env_path, "--test",
+        )
         self.assertEqual(rc, 0)
         created_sessions = [b for m, p, b in self.hub.calls if m == "POST" and p == "/api/agent/sessions"]
-        self.assertEqual(len(created_sessions), 1)
-        self.assertEqual(created_sessions[0]["session"], "epic-claimer")
+        self.assertEqual([s["session"] for s in created_sessions], ["epic-claimer", "epic-claimer-alert"])
         self.assertEqual(created_sessions[0]["display_fields"], ["event", "message"])
         self.assertEqual(created_sessions[0]["retention_days"], 30)
-        tasks = [b for m, p, b in self.hub.calls if m == "POST" and p == "/api/agent/tasks"]
-        self.assertEqual(len(tasks), 1)
-        t = tasks[0]
-        self.assertEqual(t["session"], "epic-claimer")
-        self.assertEqual(t["name"], "Epic 免费游戏领取失败提醒")
-        self.assertEqual(t["scope_type"], "recent_min")
-        self.assertEqual(t["scope_minutes"], 35)
-        self.assertEqual(t["notify_when"], "matched")
-        self.assertEqual(t["condition_logic"], "all")
-        self.assertEqual(t["conditions"], [{"type": "keyword", "value": "领取失败"}])
-        self.assertEqual(t["notifiers"][0]["type"], "email")
-        self.assertEqual(t["notifiers"][0]["config"]["smtp_password"], "s3cret-pass")
-        self.assertEqual(t["notifiers"][0]["config"]["to"], "a@example.com")
-        # 环境变量文件写入了带 token 的接收 URL，且其余行保留
+
+        tasks = self._post_tasks()
+        self.assertEqual(len(tasks), 4)
+        def pick(session, name):
+            return next(t for t in tasks if t["session"] == session and t["name"] == name)
+        ev = pick("epic-claimer", "Epic 领取结果通知")
+        self.assertEqual(ev["scope_type"], "recent_min")
+        self.assertEqual(ev["scope_minutes"], 6)
+        self.assertEqual(ev["notify_when"], "matched")
+        self.assertEqual(ev["condition_logic"], "any")
+        self.assertEqual(ev["conditions"], [
+            {"type": "field_equals", "path": "event", "value": "claim_success"},
+            {"type": "field_equals", "path": "event", "value": "claim_failed"},
+        ])
+        self.assertEqual(ev["notifiers"][0]["type"], "email")
+        self.assertEqual(ev["notifiers"][0]["config"]["smtp_password"], "s3cret-pass")
+        self.assertEqual(ev["notifiers"][0]["config"]["to"], "a@example.com")
+
+        alert_main = pick("epic-claimer", "Epic 登录丢失与无法访问提醒")
+        self.assertEqual([c["value"] for c in alert_main["conditions"]], ["login_lost", "unreachable"])
+        self.assertEqual(alert_main["notifiers"][0]["type"], "email")
+        alert_special = pick("epic-claimer-alert", "Epic 登录丢失与无法访问提醒")
+        self.assertEqual(alert_special["notifiers"][0]["type"], "pushplus")
+        self.assertEqual(alert_special["notifiers"][0]["config"]["token"], "pp-special")
+
+        hb = pick("epic-claimer", "Epic 领取器心跳监测")
+        self.assertEqual(hb["notify_when"], "unmatched")
+        self.assertEqual(hb["scope_minutes"], 10)
+        self.assertEqual(hb["conditions"], [{"type": "keyword", "value": "Epic 领取器心跳"}])
+        self.assertIn("*/5 * * * *", hb["cron"])
+        self.assertIn("30 8 * * *", hb["cron"])
+        self.assertEqual(hb["notifiers"][0]["type"], "email")
+
         content = open(env_path, encoding="utf-8").read()
         self.assertIn("RUN_TIMES=09:20,21:20", content)
         self.assertRegex(content, r"WEBHOOK_URL=http://127\.0\.0\.1:\d+/hook/epic-claimer/TOKEN0001abcdefghijklmnop")
-        # --test 调用了 test-notify 与 run
-        paths = [p for m, p, b in self.hub.calls]
-        self.assertTrue(any(p.endswith("/test-notify") for p in paths))
-        self.assertTrue(any(p.endswith("/run") for p in paths))
+        self.assertRegex(content, r"WEBHOOK_SPECIAL_URL=http://127\.0\.0\.1:\d+/hook/epic-claimer-alert/TOKEN0002abcdefghijklmnop")
+        test_paths = [p for m, p, b in self.hub.calls if m == "POST" and p.endswith("/test-notify")]
+        self.assertEqual(len(test_paths), 4)
 
-    def test_existing_session_and_task_patch_without_notifiers(self):
+    def test_alert_task_gets_unified_plus_special_without_special_session(self):
+        rc = self.run_cli("--pushplus-token", "pp-token-123", "--special-email-to", "alert@example.com", "--special-smtp-pass", "s3cret-special")
+        self.assertEqual(rc, 0)
+        tasks = {t["name"]: t for t in self._post_tasks()}
+        alert = tasks["Epic 登录丢失与无法访问提醒"]
+        self.assertEqual([n["type"] for n in alert["notifiers"]], ["pushplus", "email"])
+        self.assertEqual(alert["notifiers"][1]["config"]["to"], "alert@example.com")
+        self.assertEqual(alert["notifiers"][1]["config"]["subject_prefix"], "[Epic 领取告警] ")
+        self.assertEqual(tasks["Epic 领取结果通知"]["notifiers"][0]["type"], "pushplus")
+
+    def test_alert_task_falls_back_to_unified_notifier(self):
+        rc = self.run_cli("--pushplus-token", "pp-token-123")
+        self.assertEqual(rc, 0)
+        tasks = {t["name"]: t for t in self._post_tasks()}
+        alert = tasks["Epic 登录丢失与无法访问提醒"]
+        self.assertEqual(alert["notifiers"][0]["type"], "pushplus")
+        self.assertEqual(alert["notifiers"][0]["config"]["token"], "pp-token-123")
+
+    def test_existing_session_and_tasks_patch_without_notifiers(self):
         self.run_cli("--pushplus-token", "pp-token-123")
         self.hub.calls.clear()
-        rc = self.run_cli("--cron", "*/15 * * * *")
+        rc = self.run_cli("--event-cron", "*/15 * * * *")
         self.assertEqual(rc, 0)
         self.assertEqual([c for c in self.hub.calls if c[0] == "POST" and c[1] == "/api/agent/sessions"], [])
         patches = [b for m, p, b in self.hub.calls if m == "PATCH"]
-        self.assertEqual(len(patches), 1)
-        self.assertNotIn("notifiers", patches[0])
-        self.assertEqual(patches[0]["cron"], "*/15 * * * *")
-        self.assertEqual(list(self.hub.tasks.values())[0]["notifiers"][0]["type"], "pushplus")
+        self.assertEqual(len(patches), 3)
+        for patch in patches:
+            self.assertNotIn("notifiers", patch)
+            if patch["name"] == "Epic 领取器心跳监测":
+                self.assertIn("*/5 * * * *", patch["cron"])
+            else:
+                self.assertEqual(patch["cron"], "*/15 * * * *")
+        self.assertEqual(len(self.hub.tasks), 3)
+        for task in self.hub.tasks.values():
+            self.assertEqual(task["notifiers"][0]["type"], "pushplus")
 
     def test_existing_session_rotate_token(self):
         self.run_cli("--no-task")
@@ -200,7 +247,7 @@ class SetupWebhookHubTests(unittest.TestCase):
     def test_new_task_without_notifier_fails(self):
         rc = self.run_cli()
         self.assertEqual(rc, 1)
-        self.assertEqual([c for c in self.hub.calls if c[0] == "POST" and c[1] == "/api/agent/tasks"], [])
+        self.assertEqual(self._post_tasks(), [])
 
     def test_bad_key(self):
         rc = setup.main(["--base-url", self.base, "--key", "whk_wrong_key"])
@@ -212,7 +259,8 @@ class SetupWebhookHubTests(unittest.TestCase):
             json.dump([{"type": "ntfy", "config": {"server": "https://ntfy.sh", "topic": "epic-demo"}}], fh)
         rc = self.run_cli("--notifiers-json", nf)
         self.assertEqual(rc, 0)
-        tasks = [b for m, p, b in self.hub.calls if m == "POST" and p == "/api/agent/tasks"]
+        tasks = self._post_tasks()
+        self.assertEqual(len(tasks), 3)
         self.assertEqual(tasks[0]["notifiers"][0]["type"], "ntfy")
 
 

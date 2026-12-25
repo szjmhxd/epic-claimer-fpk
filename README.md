@@ -1,12 +1,19 @@
 # Epic 免费游戏领取（epic-claimer）for 飞牛 fnOS
 
-原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**，领取失败时通过 **Webhook Hub** 推送告警。
+原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（飞牛桌面 Web 弹窗打开，也可点「独立窗口」在浏览器新标签页打开），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
 
 > 核心思路：Epic 公开的免费游戏接口拿列表 → 通过 CDP 复用飞牛应用中心「Chrome 浏览器」（fygo-browser）里**已登录的 Epic 会话** → 打开官方 0 元结算页点击「下订单 / Place Order」→ 轮询订单结果 → 失败写日志并发 Webhook Hub 通知。
 
 ## 图形化管理界面
 
-装好后在飞牛桌面点击 **Epic 免费游戏** 图标即可打开（内嵌 HTTP 服务同时监听 `127.0.0.1:39393` 与桌面网关用的 `app.sock`，兼容 `/app/epic-claimer` 前缀）；同一局域网 / Tailscale 下也可直接访问 `http://<NAS 地址>:39393/`（需在 `epic-claimer.env` 里加 `WEB_HOST=0.0.0.0` 并重启应用）。
+装好后在飞牛桌面点击 **Epic 免费游戏** 图标即可在 **飞牛 Web 弹窗**里打开（桌面网关经 `app.sock` 反代，兼容 `/app/epic-claimer` 前缀）；界面工具栏也有 **独立窗口** 按钮，会在浏览器新标签页打开同一页面（参考 `port-manager` 摄像头工作台的做法）。
+
+**登录 / 令牌怎么来（不用再改 `WEB_HOST=0.0.0.0`）**
+
+- 进入页面会先加载 vendored 的飞牛宿主 SDK `trim-web-app.js`，调用 `getSessionCredentials()` 尝试从飞牛 Web 宿主获取会话凭证（弹窗内自动生效）。
+- 独立窗口打开时如果拿不到宿主凭证，页面会显示引导：先在浏览器登录飞牛桌面，重试「重新检测」，或从 NAS 上的 `/var/apps/epic-claimer/var/web-access-token.txt`（或配置项 `WEB_ACCESS_TOKEN`）复制访问令牌粘贴进来，也可以直接访问 `http://<NAS 地址>:39393/?token=<令牌>`。
+- 只有非回环监听（如 `WEB_HOST=0.0.0.0`）且请求来自非本机 TCP 时才校验令牌（`X-Epic-Token` / `Authorization: Bearer` / `?token=`）；unix socket（飞牛弹窗网关）与 `127.0.0.1` 免令牌。未配置 `WEB_ACCESS_TOKEN` 时会自动生成随机令牌并写入 `web-access-token.txt`（权限 600）。
+- 飞牛弹窗 → 独立窗口切换由前端 `trim-web-app.js` + `/api/auth/status` 判断，默认零配置可用。
 
 界面按 Apple HIG 设计：系统字体栈、语义色与浅色 / 深色跟随系统、宽屏（≥900px）左侧边栏、窄屏底部标签栏、44px 触控热区，文本对比度经 `apple-design/scripts/contrast.mjs` 校验（浅色 / 深色全部 ≥ 4.5:1），不加载任何外链字体 / 脚本 / 图片。
 
@@ -14,8 +21,8 @@
 | --- | --- |
 | **免费** | 当前限免卡片（封面、**是否已领取**、失败原因、**免费时间窗口与剩余倒计时 + 剩余进度条**、在 Epic 查看）、**即将免费**列表、下次自动检查时间与失败重试时间；工具栏 **立即领取**（手动触发守护进程执行并自动刷新结果） |
 | **历史** | **历史免费游戏**（每次检查累计的免费场次，含历史状态，可按名称筛选）与 **本软件领取过的游戏列表**（新领取 / 当时已在库，按领取时间倒序） |
-| **通知** | Webhook Hub 地址与冷却配置状态、**发送测试通知**、上次运行结果（逐游戏状态与失败原因）、**通知记录**（已发送 / 未发送 / 冷却中）、最近 80 行运行日志 |
-| **设置** | 在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、Webhook 接收 URL（可清除、留空不改）、通知冷却、领取成功也通知 —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
+| **通知** | 统一 / 特殊 Webhook 渠道状态、**四类事件**（领取成功 / 领取失败 / 登录丢失 / 无法访问）的统一开关与特殊渠道开关、**心跳状态**（上次成功、下次时间、次数、失败原因）、按事件**发送测试通知**、上次运行结果（逐游戏状态与失败原因）、**通知记录**（含渠道：统一 / 特殊）、最近 80 行运行日志 |
+| **设置** | 在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、**统一 Webhook URL** 与**特殊 Webhook URL**（各自可清除、留空不改）、**事件独立开关**（领取成功 / 领取失败 / 登录丢失 / 无法访问，及登录丢失 / 无法访问是否走特殊渠道）、**心跳开关与间隔**、通知冷却 —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
 
 | 浅色 · 宽屏 | 深色 · 宽屏 |
 | --- | --- |
@@ -32,8 +39,15 @@
 - **复用现有登录态**：不保存、不读取、不落盘 Epic 账号密码或 Cookie；直接复用飞牛「Chrome 浏览器」里的会话（与 `jlc-sign` 凭证同步同一套 CDP 习惯）。
 - **免费列表纯 HTTP**：调用 Epic 公开的 `freeGamesPromotions` 接口，同时给出「当前免费」与「即将免费」。
 - **幂等**：本地 `state.json` 记录每个 offer 的领取状态与场次结束时间，已领过的自动跳过；同一 offer 新一期免费活动会重新尝试。
-- **失败可观测**：失败原因分类（浏览器 CDP 不可达 / 未登录 / 被安全验证拦截 / 结算页未找到下单按钮 / 验证码 / 下单超时 / 接口失败 / 脚本异常），失败时把页面文本快照落到 `debug/`，同时把结构化消息发给 Webhook Hub。
-- **Webhook Hub 告警**：内置 `scripts/setup_webhook_hub.py` 用 Agent API 一键创建 `epic-claimer` 会话 +「Epic 免费游戏领取失败提醒」定时任务，失败消息按关键词「领取失败」触发通知（邮箱 / PushPlus / ntfy 等 15 种渠道由 Webhook Hub 侧配置），带同因冷却（默认 12 小时）防打扰。
+- **失败与事件可观测**：失败原因分类（浏览器 CDP 不可达 / 未登录 / 被安全验证拦截 / 结算页未找到下单按钮 / 验证码 / 下单超时 / 接口失败 / 脚本异常），失败时把页面文本快照落到 `debug/`，同时把结构化消息发给 Webhook Hub。
+- **多事件通知**：
+  - `claim_success`：本轮有新领取成功；
+  - `claim_failed`：领取流程失败（未登录 / CDP 不可达这类会优先归到 `login_lost` / `unreachable`，方便单独走特殊渠道）；
+  - `login_lost`：CDP 正常但 Epic 未登录 / 登录态失效 / 被安全验证拦截；
+  - `unreachable`：Epic 免费列表接口请求失败或 Chrome 浏览器 CDP 不可达；
+  - `heartbeat`：守护进程定时心跳（默认每 5 分钟评估一次），供 Webhook Hub 心跳任务做失联监测。
+- **统一渠道 + 特殊渠道**：`WEBHOOK_URL` 接收所有已开启事件；`WEBHOOK_SPECIAL_URL` 只接收 `login_lost` / `unreachable`（可分别开关 `NOTIFY_SPECIAL_*`），适合把「登录丢失」或「领取器失联」单独推到即时提醒渠道。每个事件都有统一开关与冷却（默认 12 小时），测试通知绕过开关与冷却并保留事件类型供 Webhook Hub 路由。
+- **Webhook Hub 配套脚本**：内置 `scripts/setup_webhook_hub.py` 用 Agent API 一次创建会话 `epic-claimer`（可选 `--special-session epic-claimer-alert`）与三条任务：「Epic 领取结果通知」「Epic 登录丢失与无法访问提醒」「Epic 领取器心跳监测」（`notify_when=unmatched`，参考 `clawhunt_vm` 的失联监测）；通知渠道（邮箱 / PushPlus / ntfy 等由 Webhook Hub 侧配置）参考 `bettergi` 任务的字段，见 [docs/webhookhub.md](docs/webhookhub.md)。
 - **计划 + 重试**：默认每天 `09:20`、`21:20` 检查；若当前有免费游戏尚未领到，会按 `RETRY_COOLDOWN_MIN`（默认 180 分钟）自动重试；安装后首次启动会立即自检一次。
 - 配置文件：`/var/apps/epic-claimer/var/epic-claimer.env`；界面「设置」页可直接在线修改并立即生效，手动编辑后重启应用生效。
 
@@ -67,9 +81,9 @@ epic-claimer-fpk/
 │  └─ ICON.PNG / ICON_256.PNG
 ├─ vendor/app/epic-claimer.py  领取核心（免费列表 / CDP 页面操作 / 状态 / Webhook 通知 / 守护）
 ├─ vendor/app/epic_claimer_web.py  内嵌 Web 管理界面服务（HTTP API + 静态资源 + unix socket）
-├─ vendor/app/ui/              管理界面前端（index.html / app.css / app.js / favicon.svg，无外链、无内联脚本）
+├─ vendor/app/ui/              管理界面前端（index.html / app.css / app.js / trim-web-app.js / favicon.svg，无外链、无内联脚本）
 ├─ scripts/build-fpk.mjs       零依赖 fpk 打包脚本（Windows 可跑，沿用 fygo-cdp-forward-fpk 模板）
-├─ scripts/setup_webhook_hub.py  用 Webhook Hub Agent API 一键建会话 + 失败提醒任务
+├─ scripts/setup_webhook_hub.py  用 Webhook Hub Agent API 一键建会话 + 三条任务（领取结果 / 登录丢失与无法访问 / 心跳监测）
 ├─ tests/                      单元测试 + Web 接口测试 + CDP 集成测试（本地 Chrome + mock 站点）
 └─ docs/                       补充文档与界面截图（docs/screenshots/）
 ```
@@ -84,7 +98,7 @@ epic-claimer-fpk/
 
 **安装步骤**
 
-1. 把 `dist/epic-claimer_1.1.0_all.fpk` 拷到 NAS。
+1. 把 `dist/epic-claimer_1.2.0_all.fpk` 拷到 NAS。
 2. fnOS 应用中心 → 手动安装 → 选择该 fpk（从 1.0.0 升级会保留配置与状态；升级向导里会尽量保留原有数据）。
 3. 装完自动启动，桌面会出现 **Epic 免费游戏** 图标（点开即图形界面），并在约 15 秒后进行首次自检：正常会直接领取当前免费游戏；若未登录 / CDP 不通，会按失败原因发 Webhook 通知（未配置 `WEBHOOK_URL` 时只写本地日志）。
 
@@ -97,7 +111,9 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --status        # 配置 +
 python3 /var/apps/epic-claimer/target/epic-claimer.py --check         # 免费列表 + CDP + Epic 登录态（不领取）
 python3 /var/apps/epic-claimer/target/epic-claimer.py --once --dry-run # 只定位「下订单」按钮，不真正点击
 python3 /var/apps/epic-claimer/target/epic-claimer.py --once          # 立即领取一次
-python3 /var/apps/epic-claimer/target/epic-claimer.py --test-webhook  # 给 WEBHOOK_URL 发一条测试消息
+python3 /var/apps/epic-claimer/target/epic-claimer.py --test-webhook  # 给统一渠道发一条测试消息（event=test）
+python3 /var/apps/epic-claimer/target/epic-claimer.py --test-webhook login_lost  # 指定事件测试（claim_success/claim_failed/login_lost/unreachable/heartbeat/test），同时发统一与特殊渠道
+python3 /var/apps/epic-claimer/target/epic-claimer.py --heartbeat     # 立即发一次心跳
 python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1 --web-port 39394 # 只启动界面预览（不领取、不监听 app.sock）
 ```
 
@@ -109,29 +125,49 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | --- | --- | --- |
 | `CDP_BASE` | `http://127.0.0.1:16002` | 飞牛「Chrome 浏览器」CDP 网关（只监听回环） |
 | `CDP_HOST_HEADER` | 自动 | CDP 请求 `Host` 头，默认 `127.0.0.1:<CDP_BASE 端口>`（fygo-browser 网关要求 loopback） |
-| `WEBHOOK_URL` | 空 | Webhook Hub 会话的**静态接收 URL（含 Token）**；留空则失败只写日志。由 `scripts/setup_webhook_hub.py` 生成 |
+| `WEBHOOK_URL` | 空 | **统一渠道**：Webhook Hub 会话的静态接收 URL（含 Token）；留空则只写日志。由 `scripts/setup_webhook_hub.py` 生成 |
+| `WEBHOOK_SPECIAL_URL` | 空 | **特殊渠道**：只用于 `login_lost` / `unreachable` 的第二个接收 URL（通常指向独立会话 `epic-claimer-alert`）；可留空 |
 | `RUN_TIMES` | `09:20,21:20` | 每天定时检查时刻（本地时间，逗号分隔） |
 | `RETRY_COOLDOWN_MIN` | `180` | 有游戏失败 / 未登录时的重试间隔（分钟） |
-| `NOTIFY_COOLDOWN_HOURS` | `12` | 同一失败原因的 Webhook 通知冷却（小时） |
-| `NOTIFY_SUCCESS` | `0` | 置 `1` 时领取成功也发一条 Webhook 消息（`event=claim_success`） |
+| `NOTIFY_COOLDOWN_HOURS` | `12` | 同一事件 / 失败原因的 Webhook 通知冷却（小时） |
+| `NOTIFY_SUCCESS` | `1` | 领取成功是否发通知（`event=claim_success`） |
+| `NOTIFY_FAILURE` | `1` | 普通领取失败是否发通知（`event=claim_failed`） |
+| `NOTIFY_LOGIN_LOST` | `1` | 登录丢失 / 安全验证是否发通知（`event=login_lost`） |
+| `NOTIFY_UNREACHABLE` | `1` | Epic 接口 / CDP 不可达是否发通知（`event=unreachable`） |
+| `NOTIFY_SPECIAL_LOGIN_LOST` | `1` | 登录丢失是否同时发到 `WEBHOOK_SPECIAL_URL` |
+| `NOTIFY_SPECIAL_UNREACHABLE` | `1` | 无法访问是否同时发到 `WEBHOOK_SPECIAL_URL` |
+| `HEARTBEAT_ENABLED` | `1` | 是否发送定时心跳（供 Webhook Hub 失联监测） |
+| `HEARTBEAT_INTERVAL_MIN` | `5` | 心跳最小间隔（分钟） |
 | `DRY_RUN` | `0` | 置 `1` 时只定位按钮不点击（守护进程同理） |
 | `CLAIM_TIMEOUT` | `75` | 点击下单后等待订单结果的秒数 |
 | `PAGE_TIMEOUT` | `45` | 打开页面 / 等待按钮出现的秒数 |
 | `MAX_CLAIMS_PER_RUN` | `0` | 单次最多尝试领取几个（0 = 不限） |
 | `COUNTRY` / `LOCALE` | `CN` / `zh-CN` | 免费列表区域与语言 |
 | `DAEMON_START_DELAY_SEC` | `15` | 守护进程启动后首次运行前等待秒数 |
-| `WEB_HOST` | `127.0.0.1` | 管理界面 TCP 监听地址；改 `0.0.0.0` 可局域网 / Tailscale 直连 `http://<NAS 地址>:39393/`（无登录鉴权，请只在可信网络开启） |
+| `WEB_HOST` | `127.0.0.1` | 管理界面 TCP 监听地址；一般**不用改**（飞牛弹窗走 `app.sock`，独立窗口用浏览器访问时再由飞牛宿主取 token）。改 `0.0.0.0` 可局域网 / Tailscale 直连，此时自动启用访问令牌校验（见上方说明） |
+| `WEB_ACCESS_TOKEN` | 空（自动生成） | 访问令牌；留空且 `WEB_HOST` 非回环时自动生成并写入 `web-access-token.txt`（600） |
 | `WEB_PORT` | 空（用 `TRIM_SERVICE_PORT`，即 `39393`） | 管理界面 TCP 端口 |
 | `WEB_SOCKETS` | 空 | 管理界面 unix socket 路径（冒号分隔）；留空自动用 `target/app.sock` 与 `var/app.sock` 两处供飞牛桌面网关反代 |
 
-## 接入 Webhook Hub（领取失败通知）
+## 接入 Webhook Hub（多事件通知 + 心跳）
 
-失败时本应用向 `WEBHOOK_URL` POST 一条 JSON（`Content-Type: application/json`）：
+本应用向 `WEBHOOK_URL`（统一渠道）POST 一条 JSON（`Content-Type: application/json`），事件按 `event` 字段区分；`login_lost` / `unreachable` 还会同时发到 `WEBHOOK_SPECIAL_URL`（特殊渠道，若已配置）：
+
+| event | 触发条件 | 是否可发特殊渠道 | 消息示例（`message`） |
+| --- | --- | --- | --- |
+| `claim_success` | 本轮有新领取成功 | 否 | `Epic 免费游戏领取成功：Sea of Stars…` |
+| `claim_failed` | 领取流程失败（结算页找不到按钮 / 验证码 / 下单超时等） | 否 | `Epic 免费游戏领取失败：Sea of Stars（结算页未找到下单按钮）…` |
+| `login_lost` | 未登录 / 登录态失效 / 被安全验证拦截 | 是（`NOTIFY_SPECIAL_LOGIN_LOST`） | `Epic 登录丢失：… 请在 Chrome 浏览器里重新登录 Epic 账号` |
+| `unreachable` | Epic 免费列表接口失败 / Chrome 浏览器 CDP 不可达 | 是（`NOTIFY_SPECIAL_UNREACHABLE`） | `Epic 领取器无法访问：Chrome 浏览器 CDP 不可达…` |
+| `heartbeat` | 守护进程定时心跳（默认每 5 分钟评估） | 否 | `Epic 领取器心跳：运行正常…`（供 Webhook Hub 心跳任务做 `unmatched` 失联监测） |
+| `test`（或 `--test-webhook <event>`） | 界面 / CLI 测试 | 按事件 | `Epic 领取器测试通知（<事件名>，不是真实事件）` |
+
+失败消息体示例：
 
 ```json
 {
   "source": "epic-claimer",
-  "app": "epic-claimer/1.1.0",
+  "app": "epic-claimer/1.2.0",
   "event": "claim_failed",
   "level": "error",
   "message": "Epic 免费游戏领取失败：Sea of Stars（未登录 Epic 账号）。时间 2026-12-25 21:20:05，详情见 NAS 日志 /var/apps/epic-claimer/var/logs",
@@ -142,24 +178,35 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 }
 ```
 
-### 一键创建会话与提醒任务
+> 详细字段与 Webhook Hub 任务配置见 [docs/webhookhub.md](docs/webhookhub.md)；渠道字段（邮箱 SMTP、PushPlus 等）参考后台 `bettergi` 任务，失联监测参考 `clawhunt_vm` 心跳任务。
 
-1. 管理员登录 Webhook Hub 后台 → **接入密钥**（`/admin/agent-keys`）→ 生成临时 Key（有效期按需，勾选 `sessions:write`、`tasks:write`、`tasks:read`，需要 `--test` 时再加 `tasks:run`）。Key 只显示一次，形如 `whk_xxxxxxxx_…`。
+### 一键创建会话与三条任务
+
+1. 管理员登录 Webhook Hub 后台 → **接入密钥**（`/admin/agent-keys`）→ 生成临时 Key（勾选 `sessions:read/write`、`tasks:read/write/run`、`messages:read`）。Key 只显示一次，形如 `whk_xxxxxxxx_…`。
 2. 在任意能访问 Webhook Hub（`http://100.100.10.77:8787`）的机器上运行：
 
    ```bash
-   # 例：通知到邮箱（163 等 SMTP SSL 465）
+   # 统一渠道：邮箱（163 等 SMTP SSL 465），与 bettergi 任务的字段一致
    python3 scripts/setup_webhook_hub.py --key whk_xxx \
-       --email-to 你的邮箱 --smtp-user 发件邮箱 --smtp-pass '<SMTP授权码>' --test
-   # 或者复用已有 notifiers 配置：--notifiers-json notifiers.json（结构见 Webhook Hub docs/agent-api.md）
-   # 也可以同时通知 PushPlus：追加 --pushplus-token <token>
+       --email-to 1554764876@qq.com --smtp-user zlzzz122@163.com --smtp-pass '<163授权码>' \
+       --subject-prefix '[Epic 领取] ' --test
+   # 可选：特殊渠道（登录丢失 / 无法访问）单独一个会话 + PushPlus / 另一个邮箱
+   #   --special-session epic-claimer-alert --special-pushplus-token <token>
+   #   （或不建特殊会话，直接 --special-email-to ... 把特殊渠道挂在主会话的告警任务上）
+   # 也可以直接传完整 notifiers JSON：--notifiers-json notifiers.json
    ```
 
-   脚本会：创建会话 `epic-claimer`（`display_fields=event,message`，保留 30 天）→ 创建任务「Epic 免费游戏领取失败提醒」（cron `*/30 * * * *`，回溯最近 35 分钟消息，`条件=内容包含「领取失败」`，命中即通知）→ 打印**一次性的** `WEBHOOK_URL=…` → 可用 `--write-env <epic-claimer.env 路径>` 直接写入 NAS 上的配置。
-3. 如果会话已存在但没保存过接收 URL：`python3 scripts/setup_webhook_hub.py --key whk_xxx --rotate-token --write-env …`（旧 URL 立即失效）。
-4. 验证：`python3 /var/apps/epic-claimer/target/epic-claimer.py --test-webhook` 或后台点任务「立即运行」。
+   脚本会：
+   - 创建 / 复用会话 `epic-claimer`（`display_fields=event,message`，保留 30 天），打印**一次性的** `WEBHOOK_URL=…`；
+   - 创建三条任务（cron 默认 `*/5 * * * *`，回溯 `recent_min` 6 分钟，间隔略小于窗口以确保不漏消息）：
+     - **Epic 领取结果通知**：`event = claim_success | claim_failed`（`field_equals`，`any`），`notify_when=matched`，发统一渠道；
+     - **Epic 登录丢失与无法访问提醒**：`event = login_lost | unreachable`，`matched`，发统一渠道 + 特殊渠道（`--special-session` 时在特殊会话里单独建一条走特殊渠道的任务）；
+     - **Epic 领取器心跳监测**：`keyword = Epic 领取器心跳`，`notify_when=unmatched`（参考 `clawhunt_vm`），窗口内没收到心跳就通知 → 领取器/GCD 失联监测；cron 为 `*/5 * * * *\n30 8 * * *` 每天 08:30 额外汇总一次。
+   - `--write-env <epic-claimer.env 路径>` 会把 `WEBHOOK_URL` / `WEBHOOK_SPECIAL_URL` 直接写进 NAS 上的配置。
+3. 如果会话已存在但没保存过接收 URL：`--rotate-token` 可重置并返回新的 `WEBHOOK_URL`（旧 URL 立即失效）。
+4. 验证：界面「通知」页按事件发送测试通知，或运行 `epic-claimer.py --test-webhook login_lost`、`--heartbeat`，再到 Webhook Hub 后台点任务「立即运行」查看通知结果。
 
-> 说明：Webhook Hub 的定时任务本身不记录「哪条消息已通知过」，所以任务间隔与回溯窗口要匹配：默认 cron 30 分钟 + 回溯 35 分钟，每条失败消息只会被命中一次；本应用侧还有同因 12 小时通知冷却，避免反复打扰。
+> 说明：Webhook Hub 的任务引擎不会记录「哪条消息已通知过」，因此脚本把 cron 间隔（5 分钟）设得比回溯窗口（6 分钟）略短，让同一条消息只被一个运行窗口命中一次；任务级 `run_task` 无消息级去重，若把窗口开太大可能重复推送。本应用侧另有按事件冷却（默认 12 小时），测试通知会绕过开关与冷却。新版任务不依赖 `message` 关键词做事件路由（改用 `field_equals event`），`message` 关键词只用于心跳任务。
 
 ### 失败原因（`failures[].reason`）
 
@@ -178,7 +225,8 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | 路径（`/var/apps/epic-claimer/var/`，即 `TRIM_PKGVAR`） | 说明 |
 | --- | --- |
 | `epic-claimer.env` | 配置（600 权限） |
-| `state.json` | 每个 offer 的状态、领取历史（最近 300 条）、历史免费场次 `offers_seen`（最近 400 条）、通知记录 `notifications`（最近 60 条）、上次运行摘要、手动触发记录、通知冷却记录、下次计划/重试时间戳 |
+| `web-access-token.txt` | 非回环监听时自动生成的界面访问令牌（600；`WEB_ACCESS_TOKEN` 为空时生成） |
+| `state.json` | 每个 offer 的状态、领取历史（最近 300 条）、历史免费场次 `offers_seen`（最近 400 条）、通知记录 `notifications`（最近 60 条，含 `event` / `channel` 统一或特殊）、上次运行摘要、手动触发记录、通知冷却记录、心跳状态 `heartbeat`、下次计划/重试时间戳 |
 | `logs/claimer.log` | 运行日志（>2MB 轮转为 `.1`） |
 | `logs/lifecycle.log` | 安装 / 升级 / 启动 / 停止记录 |
 | `debug/*-fail.txt` | 失败时的页面 URL + 文本快照（诊断页面改版用，不含 Cookie） |
@@ -186,8 +234,8 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 ## 安全说明
 
 - 不保存 Epic 账号、密码、Cookie、Token；CDP 只用于在同源页面上下文里读 DOM 与模拟鼠标点击。
-- `WEBHOOK_URL` 含接收 Token：只写在权限 600 的 `epic-claimer.env`，日志与界面里一律脱敏（`mask_secret`）；界面只显示域名前缀与尾号。
-- 管理界面**没有登录鉴权**：默认只监听 `127.0.0.1`，由飞牛桌面网关经 `app.sock` 访问；界面提供的写操作只有「立即领取」「发送测试通知」「保存白名单设置项」，保存时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。只有在可信局域网 / Tailscale 内才建议设置 `WEB_HOST=0.0.0.0`。
+- `WEBHOOK_URL` / `WEBHOOK_SPECIAL_URL` 含接收 Token：只写在权限 600 的 `epic-claimer.env`（以及 `data/` 下 gitignored 的本地草稿），日志与界面里一律脱敏（`mask_secret`）；界面只显示域名前缀与尾号。
+- 管理界面鉴权：飞牛弹窗经 `app.sock`（unix socket）与 `127.0.0.1` 访问免令牌，页面启动时通过 `trim-web-app.js` 向飞牛宿主申请会话凭证；当 `WEB_HOST` 为非回环地址且请求来自其他主机时，所有 `/api/*`（除 `/api/health`、`/api/auth/status` 与静态资源）必须携带 `X-Epic-Token` / `Authorization: Bearer` / `?token=`，令牌来自 `WEB_ACCESS_TOKEN`，未配置则自动生成随机令牌并写入 `var/web-access-token.txt`（600）。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「保存白名单设置项」，保存时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
 - 不向任何第三方上报数据；只访问 Epic 官方域名（界面卡片封面图直连 Epic CDN）、本机 CDP 与你配置的 Webhook Hub。
 - 自动化领取处于 Epic 服务条款的灰色地带，存在风控 / 封号理论风险，请自行评估（建议用不常用的小号先试）。
 
@@ -201,7 +249,7 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 ## 开发与测试
 
 ```powershell
-# 单元测试（纯函数 / 状态 / 通知冷却 / 配置 / 调度 / Webhook 配置脚本 / Web 管理界面接口）
+# 单元测试（纯函数 / 状态 / 多事件通知与特殊渠道 / 心跳 / 配置 / 调度 / Webhook Hub 配置脚本 / Web 管理界面接口与令牌）
 python -m unittest tests.test_epic_claimer tests.test_setup_webhook_hub tests.test_web -v
 
 # CDP 集成测试：需要本机 Chrome（自动 headless 启动）；无 Chrome 时自动跳过，可用 CHROME_PATH 指定
