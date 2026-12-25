@@ -1,0 +1,5 @@
+# 全部文本文件统一 LF（fpk 的 cmd/wizard 脚本必须是 LF，Windows 克隆后也不能变 CRLF）
+* text=auto eol=lf
+*.PNG binary
+*.fpk binary
+*.tgz binary
