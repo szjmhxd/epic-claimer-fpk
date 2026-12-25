@@ -1,5 +1,7 @@
 # Webhook Hub 接入补充说明
 
+> 日常配置与验证可直接用图形界面的「通知」「设置」页完成：填写 / 清除 Webhook URL、点「发送测试通知」、在「通知记录」里查看每条通知是否发送成功（含未配置、冷却中、发送失败等说明），以及查看上次运行的逐游戏失败原因。也可以选择发送 `NOTIFY_SUCCESS` 的领取成功通知（成功消息同样会记入通知记录）。
+
 ## 消息体
 
 ### 失败（`event=claim_failed`，触发通知）
@@ -7,7 +9,7 @@
 ```json
 {
   "source": "epic-claimer",
-  "app": "epic-claimer/1.0.0",
+  "app": "epic-claimer/1.1.0",
   "event": "claim_failed",
   "level": "error",
   "message": "Epic 免费游戏领取失败：Sea of Stars（未登录 Epic 账号）。时间 2026-12-25 21:20:05，详情见 NAS 日志 …",

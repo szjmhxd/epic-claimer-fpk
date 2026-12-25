@@ -1,0 +1,17 @@
+{
+  ".url": {
+    "epic-claimer.main": {
+      "title": "Epic 免费游戏",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/epic-claimer",
+      "gatewaySocket": "app.sock",
+      "url": "/app/epic-claimer",
+      "allUsers": true,
+      "control": {
+        "accessPerm": "readonly"
+      }
+    }
+  }
+}

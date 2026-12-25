@@ -150,7 +150,7 @@ function buildOne(platform, version) {
   const pkgDir = path.join(stage, 'package');
   fs.mkdirSync(pkgDir, { recursive: true });
   fs.writeFileSync(path.join(pkgDir, 'app.tgz'), appTgz);
-  for (const dir of ['cmd', 'config', 'wizard']) {
+  for (const dir of ['cmd', 'config', 'wizard', 'ui']) {
     const src = path.join(FPK_DIR, dir);
     assertFile(src);
     copyDir(src, path.join(pkgDir, dir));

@@ -10,10 +10,12 @@ if [ ! -f "${APP_DIR}/epic-claimer.py" ]; then
   exit 1
 fi
 chmod 755 "${APP_DIR}/epic-claimer.py" 2>/dev/null || true
+# 图形界面静态资源只需可读；unix socket 由主进程启动时自行创建（目录由 main 脚本确认可写）
+chmod -R a+rX "${APP_DIR}/ui" 2>/dev/null || true
 if [ ! -f "${ENV_FILE}" ]; then
   cat > "${ENV_FILE}" <<'EOF'
 # Epic 免费游戏领取（epic-claimer）配置文件
-# 修改后需在应用中心重启本应用生效。所有配置也可留空使用默认值。
+# 修改后可在图形界面「设置」里在线修改并立即生效（字段说明同样适用）；手动编辑本文件后需在应用中心重启本应用。
 
 # 飞牛「Chrome 浏览器」(fygo-browser) 的 CDP 网关（只监听回环，默认即可）
 # CDP_BASE=http://127.0.0.1:16002

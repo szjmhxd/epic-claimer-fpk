@@ -1,12 +1,14 @@
 appname               = epic-claimer
-version               = 1.0.0
+version               = 1.1.0
 display_name          = Epic 免费游戏领取
-desc                  = 自动领取 Epic Games 商店每周 / 每日限免游戏，原生 fnOS 服务（纯 Python 标准库，不依赖 Docker、不内置浏览器）。通过 Epic 公开的免费游戏接口获取当前免费列表，复用飞牛「Chrome 浏览器」（fygo-browser）里已登录的 Epic 会话，经 CDP 打开官方 0 元结算页点击「下订单 / Place Order」完成领取。领取失败（浏览器 CDP 不可达、未登录、页面改版找不到按钮、验证码、超时等）会向 Webhook Hub 会话发送结构化消息，由 Webhook Hub 定时任务转发到邮箱 / PushPlus 等渠道。默认每天 09:20、21:20 定时检查，发现当前免费游戏未领到会按重试冷却自动重试；配置与状态保存在应用数据目录 epic-claimer.env / state.json。
+desc                  = 自动领取 Epic Games 商店每周 / 每日限免游戏，原生 fnOS 服务（纯 Python 标准库，不依赖 Docker、不内置浏览器），自带 Apple 风格的图形化管理界面（飞牛桌面图标或 39393 端口直接打开）。界面可查看当前限免与是否已领取、免费时间倒计时、即将免费、历史免费游戏、本软件领取过的游戏、领取失败与通知记录、定时任务与接下来 5 次运行时间，并支持「立即领取」、发送测试通知与在线修改定时/通知设置。领取复用飞牛「Chrome 浏览器」（fygo-browser）里已登录的 Epic 会话，经 CDP 打开官方 0 元结算页点击「下订单 / Place Order」完成领取；领取失败（浏览器 CDP 不可达、未登录、页面改版找不到按钮、验证码、超时等）会向 Webhook Hub 会话发送结构化消息，由 Webhook Hub 定时任务转发到邮箱 / PushPlus 等渠道。默认每天 09:20、21:20 定时检查，发现当前免费游戏未领到会按重试冷却自动重试；配置与状态保存在应用数据目录 epic-claimer.env / state.json。
 source                = thirdparty
 maintainer            = 十早九木
 platform              = all
 os_min_version        = 1.1.3100
+desktop_uidir         = ui
+desktop_applaunchname = epic-claimer.main
 service_port          = 39393
 checkport             = false
 ctl_stop              = true
-changelog             = 1.0.0：首个版本。原生 Python 实现（无 Docker / 无内置浏览器），经 CDP 复用飞牛「Chrome 浏览器」登录态领取 Epic 限免；支持当前 / 即将免费列表、已领跳过、失败原因分类、本地状态与调试快照、Webhook Hub 失败通知（含通知冷却）；配套 scripts/setup_webhook_hub.py 一键创建 Webhook Hub 会话与失败提醒任务。领取流程与选择器参考 vogler/free-games-claimer（AGPL-3.0）与 claabs/epicgames-freegames-node（MIT），详见仓库 README。
+changelog             = 1.1.0：新增图形化管理界面（Apple HIG 风格，跟随系统浅色 / 深色，宽屏侧边栏、窄屏底部标签栏），通过飞牛桌面图标打开并兼容 /app/epic-claimer 网关前缀；界面包含「免费」当前限免卡（封面、是否领取、免费时间窗口与剩余倒计时、失败原因、还剩进度、在 Epic 查看）、「历史」免费记录（累计每次检查看到的限免与即将免费，可搜索）与本软件领取记录、「通知」Webhook Hub 状态 / 上次运行结果 / 通知记录 / 最近 80 行运行日志 / 发送测试通知、「设置」在线修改每日检查时间、失败重试间隔、超时、试运行、Webhook URL（可清除）、通知冷却与成功通知并立即生效；工具栏「立即领取」可手动触发守护进程执行并自动刷新结果；内嵌 HTTP 服务同时监听 127.0.0.1:39393 与 unix socket（app.sock）供桌面网关反代，纯 Python 标准库实现无新增依赖。1.0.0：首个版本。原生 Python 实现（无 Docker / 无内置浏览器），经 CDP 复用飞牛「Chrome 浏览器」登录态领取 Epic 限免；支持当前 / 即将免费列表、已领跳过、失败原因分类、本地状态与调试快照、Webhook Hub 失败通知（含通知冷却）；配套 scripts/setup_webhook_hub.py 一键创建 Webhook Hub 会话与失败提醒任务。领取流程与选择器参考 vogler/free-games-claimer（AGPL-3.0）与 claabs/epicgames-freegames-node（MIT），详见仓库 README。
