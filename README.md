@@ -217,7 +217,7 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | `Chrome 浏览器 CDP 不可达` | `fygo-browser` 没运行 / 未安装 / CDP 网关端口变了。打开一次「Chrome 浏览器」应用，或检查 `CDP_BASE` |
 | `未登录 Epic 账号` / `登录态失效（被跳转到登录页）` | 在「Chrome 浏览器」里重新登录 epicgames.com；如果登录验证一直过不去，用下面「从 Ego / Chrome 导入 Epic 登录态」 |
 | `被安全验证拦截` / `下单后遇到安全验证 / 人机校验` / `下单后出现验证码` | Epic / Cloudflare / hCaptcha 风控。在 Chrome 里打开 `store.epicgames.com` 手动领一次；脚本会按重试冷却再试 |
-| `结算页未找到下单/获取按钮` | Epic 结算页可能改版，或页面加载超时。`/var/apps/epic-claimer/var/debug/*-fail.txt` 里有当时的页面文本，提 Issue 时请附上（去掉个人信息） |
+| `结算页未找到下单/获取按钮` / `结算页下单按钮不可点击` | Epic 结算页改版、被拦截，或页面加载超时。1.4.1 起会先勾选同意条款复选框、支持 Shadow DOM 与常见付款按钮 class，等待按钮可用后再点击；失败时 `/var/apps/epic-claimer/var/debug/*-fail.txt` 末尾含 `--- diagnose ---`（可见控件与按钮 disabled 状态），配合 `*-fail.png` 截图可快速定位，提 Issue 时请附上（去掉个人信息） |
 | `等待订单结果超时` | 点了下单但 75 秒内没看到成功/失败文案；看 debug 快照或手动到 Epic 订单页确认 |
 | `免费游戏列表接口请求失败` | 访问 `store-site-backend-static-ipv4.ak.epicgames.com` 失败（网络 / DNS / 代理） |
 | `脚本异常` | 代码异常，日志里有 traceback |

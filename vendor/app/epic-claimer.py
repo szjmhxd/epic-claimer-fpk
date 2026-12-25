@@ -36,7 +36,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -50,15 +50,18 @@ PURCHASE_URL_TEMPLATE = (
 
 # 结算页主按钮候选文案（按优先级；越长越具体的放前面）
 ORDER_BUTTON_LABELS = [
-    "下订单", "确认下订单", "提交订单", "确认订单", "确认购买", "立即下单",
-    "立即购买", "购买", "领取", "获取",
-    "place order", "confirm order", "buy now", "purchase", "checkout", "get",
+    "确认并下单", "确认下订单", "提交订单", "完成订单", "下订单", "下单",
+    "确认订单", "确认购买", "立即下单", "立即购买", "确认领取", "免费领取", "领取游戏",
+    "购买", "领取", "获取", "添加至库", "添加到库", "加入库",
+    "place order", "confirm order", "complete order", "confirm purchase", "order now",
+    "add to library", "buy now", "purchase", "checkout", "claim", "get",
 ]
 
 ALREADY_OWNED_MARKERS = [
-    "已在您的库中", "已在您的收藏中", "已在库中", "已入库", "已拥有", "您已拥有",
+    "已在您的库中", "已在您的库", "已在您的收藏中", "已在库中", "已入库", "已拥有", "您已拥有",
+    "已经拥有", "已添加到您的账户", "已加入库", "已领取",
     "already in your library", "in your library", "in library", "already owned",
-    "you already own", "already purchased",
+    "you already own", "you own this", "already purchased", "already claimed",
 ]
 UNAVAILABLE_MARKERS = [
     "unavailable in your region", "not available in your region",
@@ -66,8 +69,10 @@ UNAVAILABLE_MARKERS = [
 ]
 LOGIN_MARKERS = ["/id/login", "id/login?redirect"]
 SECURITY_CHECK_MARKERS = [
-    "安全检查以继续", "安全验证", "verify you are human", "performing security verification",
-    "just a moment", "checking your browser", "challenges.cloudflare.com",
+    "安全检查", "安全验证", "再进行一步操作", "verify you are human", "performing security verification",
+    "just a moment", "checking your browser", "checking if the site connection is secure",
+    "enable javascript and cookies to continue", "challenge-platform", "cf-challenge",
+    "challenges.cloudflare.com",
 ]
 CAPTCHA_MARKERS = [
     "h_captcha", "hcaptcha", "验证码", "人机验证", "captcha", "请完成验证", "verify to continue",
@@ -483,11 +488,24 @@ def cdp_close_tab(tab_id, log=None):
 # ---------------------------------------------------------------------------
 # 页面操作封装
 # ---------------------------------------------------------------------------
-JS_SNAPSHOT = (
-    "(function(){var b=document.body;return JSON.stringify({"
-    "href:location.href,title:document.title||'',readyState:document.readyState,"
-    "text:b?(b.innerText||'').slice(0,8000):''});})()"
-)
+JS_SNAPSHOT = r"""
+(function(){
+  var b=document.body;
+  var text=b?(b.innerText||''):'';
+  var shadows=[];
+  var all=b?b.querySelectorAll('*'):[];
+  for(var i=0;i<all.length;i++){
+    var el=all[i];
+    if(el.shadowRoot){
+      var st=(el.shadowRoot.textContent||'').replace(/\s+/g,' ').trim();
+      if(st) shadows.push(st);
+    }
+  }
+  if(shadows.length){ text=(text+'\n'+shadows.join('\n')).slice(0,8000); }
+  else { text=text.slice(0,8000); }
+  return JSON.stringify({href:location.href,title:document.title||'',readyState:document.readyState,text:text});
+})()
+"""
 
 JS_FIND_CLICKABLE = r"""
 (function(labels){
@@ -497,28 +515,51 @@ JS_FIND_CLICKABLE = r"""
     var s=getComputedStyle(el);
     return s.visibility!=='hidden' && s.display!=='none' && parseFloat(s.opacity||'1')>0.05;
   }
-  var els=[].slice.call(document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]'));
+  function allElements(root){
+    var out=[];
+    function walk(r){
+      var list=r.querySelectorAll('*');
+      for(var i=0;i<list.length;i++){
+        var el=list[i];
+        out.push(el);
+        if(el.shadowRoot) walk(el.shadowRoot);
+      }
+    }
+    walk(root);
+    return out;
+  }
+  var sel='button, a, [role="button"], input[type="submit"], input[type="button"], [class*="payment-btn"], [class*="confirm-button"], [class*="order-btn"], [data-testid*="purchase"], [data-testid*="order"], [data-testid*="checkout"]';
+  var all=allElements(document);
   var items=[];
-  for(var i=0;i<els.length;i++){
-    var el=els[i];
-    if(el.disabled) continue;
-    if(el.getAttribute('aria-disabled')==='true') continue;
+  for(var i=0;i<all.length;i++){
+    var el=all[i];
+    var matches=false;
+    try{ matches=el.matches(sel); }catch(e){ matches=false; }
+    if(!matches) continue;
     if(!visible(el)) continue;
     var t=(el.innerText||el.value||el.getAttribute('aria-label')||'').replace(/\s+/g,' ').trim();
-    if(!t) continue;
-    items.push({el:el,t:t,tl:t.toLowerCase()});
+    if(!t||t.length>80) continue;
+    var dis=!!el.disabled || el.getAttribute('aria-disabled')==='true';
+    items.push({el:el,t:t,tl:t.toLowerCase(),disabled:dis});
+  }
+  function makeHit(it){
+    it.el.scrollIntoView({block:'center',inline:'center'});
+    var r=it.el.getBoundingClientRect();
+    if(r.width<=2||r.height<=2) return null;
+    return JSON.stringify({ok:true,text:it.t,x:r.left+r.width/2,y:r.top+r.height/2,disabled:it.disabled,tag:(it.el.tagName||'').toLowerCase()});
   }
   for(var li=0;li<labels.length;li++){
     var l=String(labels[li]).toLowerCase();
+    var disabledHit=null;
     for(var j=0;j<items.length;j++){
       var it=items[j];
-      var hit=(it.tl===l)||(it.tl.indexOf(l)===0)||(l.length>=6&&it.tl.indexOf(l)>=0);
+      var hit=(it.tl===l)||(it.tl.indexOf(l)===0)||(l.length>=5&&it.tl.indexOf(l)>=0);
       if(!hit) continue;
-      it.el.scrollIntoView({block:'center',inline:'center'});
-      var r=it.el.getBoundingClientRect();
-      if(r.width<=2||r.height<=2) continue;
-      return JSON.stringify({ok:true,text:it.t,x:r.left+r.width/2,y:r.top+r.height/2});
+      if(it.disabled){ if(!disabledHit) disabledHit=it; continue; }
+      var h=makeHit(it);
+      if(h) return h;
     }
+    if(disabledHit){ var hd=makeHit(disabledHit); if(hd) return hd; }
   }
   return JSON.stringify({ok:false});
 })(__LABELS__)
@@ -526,7 +567,23 @@ JS_FIND_CLICKABLE = r"""
 
 JS_FIND_CHECKBOX = r"""
 (function(){
+  function all(root){
+    var out=[];
+    function walk(r){
+      var list=r.querySelectorAll('*');
+      for(var i=0;i<list.length;i++){
+        var el=list[i]; out.push(el);
+        if(el.shadowRoot) walk(el.shadowRoot);
+      }
+    }
+    walk(root);
+    return out;
+  }
   var list=[].slice.call(document.querySelectorAll('input[type="checkbox"], #agree'));
+  var every=all(document);
+  for(var k=0;k<every.length;k++){
+    if(every[k].tagName==='INPUT' && every[k].type==='checkbox' && list.indexOf(every[k])<0) list.push(every[k]);
+  }
   for(var i=0;i<list.length;i++){
     var el=list[i];
     if(el.checked) continue;
@@ -537,6 +594,45 @@ JS_FIND_CHECKBOX = r"""
     return JSON.stringify({ok:true,x:r.left+r.width/2,y:r.top+r.height/2});
   }
   return JSON.stringify({ok:false});
+})()
+"""
+
+JS_DIAGNOSE = r"""
+(function(){
+  function visible(el){
+    var r=el.getBoundingClientRect();
+    if(r.width<=2||r.height<=2) return false;
+    var s=getComputedStyle(el);
+    return s.visibility!=='hidden' && s.display!=='none';
+  }
+  var controls=[], iframes=[], shadows=0;
+  var sel='button, a, [role="button"], input, [class*="payment"], [class*="order"], [class*="confirm"], [class*="checkout"], [data-testid]';
+  function walk(root){
+    var list=root.querySelectorAll('*');
+    for(var i=0;i<list.length;i++){
+      var el=list[i];
+      if(el.shadowRoot){ shadows++; walk(el.shadowRoot); }
+      var r=el.getBoundingClientRect();
+      if(el.tagName==='IFRAME' && visible(el)){
+        iframes.push({src:(el.getAttribute('src')||'').slice(0,160),w:Math.round(r.width),h:Math.round(r.height)});
+      }
+      var m=false;
+      try{ m=el.matches(sel); }catch(e){}
+      if(!m || !visible(el)) continue;
+      var t=(el.innerText||el.value||el.getAttribute('aria-label')||el.getAttribute('placeholder')||'').replace(/\s+/g,' ').trim();
+      if(!t || t.length>80) continue;
+      if(controls.length>=45) continue;
+      controls.push({tag:el.tagName.toLowerCase(),text:t,disabled:!!el.disabled||el.getAttribute('aria-disabled')==='true',
+        testid:(el.getAttribute('data-testid')||'').slice(0,40),cls:(typeof el.className==='string'?el.className:'').slice(0,60),
+        x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});
+    }
+  }
+  walk(document);
+  return JSON.stringify({
+    href:location.href,title:document.title||'',readyState:document.readyState,lang:document.documentElement.lang||'',
+    bodyTextLen:document.body?(document.body.innerText||'').length:0,shadowHosts:shadows,
+    controls:controls,iframes:iframes.slice(0,8)
+  });
 })()
 """
 
@@ -653,6 +749,13 @@ class Page:
             return (self.eval_js(JS_ERROR_TEXT) or "").strip()
         except Exception:  # noqa: BLE001
             return ""
+
+    def diagnose(self):
+        """收集页面诊断信息（可见控件、iframe、shadow DOM 数量等），写入失败快照便于定位页面改版。"""
+        try:
+            return json.loads(self.eval_js(JS_DIAGNOSE) or "{}")
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
 
 
 # ---------------------------------------------------------------------------
@@ -992,18 +1095,40 @@ def make_result(game, status, reason_cn="", detail="", snippet=""):
 
 
 def _wait_for_button(page, cfg, log):
-    """在结算页等待「下订单 / Place Order」等主按钮出现；返回 (btn, snap, flags)。"""
+    """在结算页等待「下订单 / Place Order」等主按钮可点击；返回 (btn, snap, flags)。
+
+    部分结算页会先显示未勾选的同意条款复选框，勾选后下单按钮才从 disabled 变为可用，
+    因此每轮先勾选可见的未选复选框，再等待可用按钮（保留 disabled 按钮文案用于失败提示）。
+    """
     timeout = max(10, cfg.int("PAGE_TIMEOUT", 45))
     deadline = time.time() + timeout
     snap = page.snapshot()
+    checked = False
+    disabled_seen = ""
     while True:
         flags = page_flags(snap)
         if flags["not_logged_in"] or flags["security_check"] or flags["already_owned"] or flags["unavailable"]:
             return None, snap, flags
+        if not checked:
+            cb = page.find_unchecked_checkbox()
+            if cb.get("ok"):
+                page.click_at(cb["x"], cb["y"])
+                checked = True
+                log("  已勾选结算页同意条款复选框")
+                time.sleep(0.5)
+                try:
+                    snap = page.snapshot()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
         btn = page.find_clickable(ORDER_BUTTON_LABELS)
-        if btn.get("ok"):
+        if btn.get("ok") and not btn.get("disabled"):
             return btn, snap, flags
+        if btn.get("ok"):
+            disabled_seen = btn.get("text") or "下单按钮"
         if time.time() >= deadline:
+            if disabled_seen:
+                flags["disabled_button"] = disabled_seen
             return None, snap, flags
         time.sleep(1.2)
         try:
@@ -1067,8 +1192,13 @@ def claim_one(page, game, cfg, log, dry_run=False, debug_dir=None):
     if flags.get("unavailable"):
         return make_result(game, "unavailable_region", "当前账号所在地区不可领取", "", snap.get("text"))
     if not btn:
-        res = make_result(game, "failed", "结算页未找到下单/获取按钮",
-                          f"页面可能改版或被拦截（{snap.get('href') or '空页面'}）", snap.get("text"))
+        if flags.get("disabled_button"):
+            res = make_result(game, "failed", "结算页下单按钮不可点击",
+                              f"找到按钮「{flags['disabled_button']}」但一直处于 disabled 状态（可能页面仍在加载或账号不满足领取条件）：{snap.get('href') or '空页面'}",
+                              snap.get("text"))
+        else:
+            res = make_result(game, "failed", "结算页未找到下单/获取按钮",
+                              f"页面可能改版或被拦截（{snap.get('href') or '空页面'}）", snap.get("text"))
         return _attach_debug(res, _dump_debug(debug_dir, game, snap, suffix="-fail", page=page, log=log))
 
     # 有同意条款勾选框时先勾选（没有就跳过）
@@ -1128,6 +1258,13 @@ def _dump_debug(debug_dir, game, snap, suffix="", page=None, log=None):
             fh.write((snap.get("text") or "")[:8000])
         out["text"] = path
         if page is not None:
+            try:
+                diag = page.diagnose()
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write("\n\n--- diagnose ---\n")
+                    fh.write(json.dumps(diag, ensure_ascii=False, indent=2)[:6000])
+            except Exception:  # noqa: BLE001
+                pass
             png = page.screenshot(os.path.join(debug_dir, base + ".png"))
             if png:
                 out["screenshot"] = png

@@ -114,6 +114,28 @@ class MockSite:
                         return self._send(400, "missing offers")
                     if site.mode == "no_button":
                         return self._send(200, "<html><body><h1>模拟结算页</h1><p>页面刚刚改版了，这里没有下单按钮，请稍后再试。</p></body></html>")
+                    if site.mode == "checkbox_gated":
+                        return self._send(200, (
+                            "<html><body><h1>模拟结算页</h1><p>请先同意条款再下单。</p>"
+                            "<label><input type='checkbox' id='agree'> 我已阅读并同意条款</label><br>"
+                            "<button id='order' disabled>下订单</button>"
+                            "<script>"
+                            "var agree=document.getElementById('agree');"
+                            "var order=document.getElementById('order');"
+                            "agree.addEventListener('change',function(){order.disabled=!agree.checked;});"
+                            "order.addEventListener('click',function(){setTimeout(function(){document.body.innerHTML='<h1>感谢您的购买！订单已确认</h1>';},300);});"
+                            "</script></body></html>"
+                        ))
+                    if site.mode == "shadow_button":
+                        return self._send(200, (
+                            "<html><body><h1>模拟结算页</h1><p>按钮在 Shadow DOM 里。</p>"
+                            "<div id='host'></div>"
+                            "<script>"
+                            "var root=document.getElementById('host').attachShadow({mode:'open'});"
+                            "root.innerHTML='<button id=\\'order\\' data-testid=\\'purchase-cta-button\\'>下订单</button>';"
+                            "root.getElementById('order').addEventListener('click',function(){setTimeout(function(){document.body.innerHTML='<h1>感谢您的购买！订单已确认</h1>';},300);});"
+                            "</script></body></html>"
+                        ))
                     return self._send(200, (
                         "<html><body><h1>模拟结算页</h1>"
                         "<p>请确认您的零元订单。</p>"
@@ -288,6 +310,10 @@ class CdpIntegrationTests(unittest.TestCase):
         self.assertTrue(any(f.endswith("-fail.png") and os.path.getsize(os.path.join(self.tmp, "debug", f)) > 1000
                             for f in debug_files), debug_files)
         self.assertTrue(str(entry.get("debug_screenshot", "")).endswith("-fail.png"))
+        txt_name = [f for f in debug_files if f.endswith("-fail.txt")][0]
+        txt = open(os.path.join(self.tmp, "debug", txt_name), encoding="utf-8").read()
+        self.assertIn("--- diagnose ---", txt)
+        self.assertIn("iframe", txt.lower())
         self.assertEqual(len(self.site.webhook_payloads), 1)
         self.assertIn("未找到下单", self.site.webhook_payloads[0]["failures"][0]["reason"])
         # 冷却期内再次失败不重复通知
@@ -309,6 +335,23 @@ class CdpIntegrationTests(unittest.TestCase):
         st = epic.State.load(self.state_path)
         self.assertEqual(st.data["last_run"]["status"], "check_ok")
         self.assertEqual(st.data["last_run"]["pending"], 1)
+
+    def test_7_checkbox_gated_button_is_enabled_then_claimed(self):
+        self.site.mode = "checkbox_gated"
+        rc, st = self._run()
+        entry = st.data["offers"]["offer-mock-1"]
+        self.assertEqual(rc, 0, entry)
+        self.assertEqual(entry["status"], "claimed", entry)
+        self.assertEqual(len(self.site.webhook_payloads), 1)
+        self.assertEqual(self.site.webhook_payloads[0]["event"], "claim_success")
+
+    def test_8_shadow_dom_button_is_clicked(self):
+        self.site.mode = "shadow_button"
+        rc, st = self._run()
+        entry = st.data["offers"]["offer-mock-1"]
+        self.assertEqual(rc, 0, entry)
+        self.assertEqual(entry["status"], "claimed", entry)
+        self.assertEqual(len(self.site.webhook_payloads), 1)
 
     def test_6_import_cookies_injects_into_chrome(self):
         # 真实 Chrome：import_cookies 把导出的 Epic Cookie 写入浏览器 Cookie 存储（verify=False 不访问外网）
