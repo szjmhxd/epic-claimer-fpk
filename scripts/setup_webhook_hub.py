@@ -158,7 +158,7 @@ def _build_one_notifier(args, special=False):
             "type": "email",
             "config": {
                 "to": email_to,
-                "subject_prefix": "[Epic 领取告警] " if special else "[Epic 领取] ",
+                "subject_prefix": (getattr(args, p + "subject_prefix", "") or ("[Epic 领取告警] " if special else "[Epic 领取] ")),
                 "smtp_host": getattr(args, p + "smtp_host", "smtp.163.com"),
                 "smtp_port": int(getattr(args, p + "smtp_port", "465")),
                 "smtp_user": getattr(args, p + "smtp_user", "") or email_to.split(",")[0].strip(),
@@ -257,6 +257,7 @@ def build_parser():
     p.add_argument("--smtp-user", default="", help="统一渠道发件邮箱（默认取 --email-to 第一个）")
     p.add_argument("--smtp-pass", default="", help="统一渠道 SMTP 授权码（不传则交互输入）")
     p.add_argument("--smtp-from-name", default="Webhook Hub")
+    p.add_argument("--subject-prefix", default="", help="统一渠道邮件主题前缀（默认「[Epic 领取] 」）")
     p.add_argument("--pushplus-token", default="", help="统一渠道 PushPlus Token（可选）")
     p.add_argument("--notifiers-json", default="", help="统一渠道 Agent API notifiers JSON（字符串或文件路径）")
     # 特殊渠道（登录丢失 / 无法访问）
@@ -266,6 +267,7 @@ def build_parser():
     p.add_argument("--special-smtp-user", default="", help="特殊渠道发件邮箱（默认取 --special-email-to 第一个）")
     p.add_argument("--special-smtp-pass", default="", help="特殊渠道 SMTP 授权码（不传则交互输入）")
     p.add_argument("--special-smtp-from-name", default="Webhook Hub")
+    p.add_argument("--special-subject-prefix", default="", help="特殊渠道邮件主题前缀（默认「[Epic 领取告警] 」）")
     p.add_argument("--special-pushplus-token", default="", help="特殊渠道 PushPlus Token（可选）")
     p.add_argument("--special-notifiers-json", default="", help="特殊渠道 Agent API notifiers JSON（字符串或文件路径）")
     return p

@@ -80,7 +80,7 @@
 python3 scripts/setup_webhook_hub.py --base-url http://100.100.10.77:8787 --key whk_xxx \
   [--session epic-claimer] [--special-session epic-claimer-alert] \
   [--email-to a@b.com --smtp-host smtp.163.com --smtp-port 465 --smtp-user x@163.com --smtp-pass '<授权码>' --subject-prefix '[Epic 领取] ' --smtp-from-name 'Webhook Hub'] \
-  [--pushplus-token <token>] [--special-email-to ... --special-smtp-pass ... --special-pushplus-token ...] \
+  [--pushplus-token <token>] [--special-email-to ... --special-smtp-pass ... --special-subject-prefix '[Epic 领取告警] ' --special-pushplus-token ...] \
   [--notifiers-json notifiers.json] [--special-notifiers-json special.json] \
   [--event-cron '*/5 * * * *'] [--event-scope-minutes 6] \
   [--heartbeat-cron $'*/5 * * * *\n30 8 * * *'] [--heartbeat-scope-minutes 10] [--heartbeat-keyword 'Epic 领取器心跳'] \
