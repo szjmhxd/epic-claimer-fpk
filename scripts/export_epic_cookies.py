@@ -15,8 +15,9 @@
 说明：
 - 只导出域名属于 epicgames.com / epicgames.dev 的 Cookie。
 - 依赖：Windows 自带 DPAPI（ctypes）；解密 v10/v11 Cookie 需要 pycryptodome（pip install pycryptodome）。
-- 数据库模式导出前请关闭对应的浏览器窗口（释放 Cookies 数据库）；CDP 模式（--cdp）通过调试端口实时读取，不需要解密数据库：
-  先关闭 Edge/Chrome 所有窗口后运行，会复用已登录配置；如果浏览器正开着，可加 --fresh-profile 用临时独立配置打开 Epic 登录页登录一次（最多等 --login-timeout 秒）。
+- 数据库模式导出前请关闭对应的浏览器窗口（释放 Cookies 数据库）；新版 Edge/Chrome 的 App-Bound（v20）加密数据库无法解密，
+  且默认配置目录不允许开启调试端口，请用 --cdp --fresh-profile：打开独立临时窗口登录 Epic，脚本通过调试端口实时读取 Cookie
+  （最多等 --login-timeout 秒），不影响正在运行的浏览器。
 - 导出文件包含登录凭据，导入后请删除，不要提交到 git。
 - 脚本不会把 Cookie 值打印到终端。
 """
@@ -545,9 +546,10 @@ def cdp_export(args):
             if args.fresh_profile:
                 raise RuntimeError("启动独立浏览器窗口失败：调试端口没有就绪")
             raise RuntimeError(
-                f"{kind} 正在运行或调试端口 {args.cdp_port} 被占用，无法复用已登录配置。\n"
-                f"请完全关闭所有 {kind} 窗口（包括后台进程）后重试；\n"
-                f"或者加 --fresh-profile：脚本会打开一个独立的 {kind} 临时窗口，你在里面登录 Epic 后自动导出（不影响现有窗口）。"
+                f"{kind} 正在运行，或新版 {kind} 不允许对默认配置目录开启调试端口（会忽略 --remote-debugging-port）。\n"
+                f"请使用 --fresh-profile：脚本会打开一个独立的 {kind} 临时窗口（不影响你现在的浏览器），\n"
+                f"你在该窗口里登录 Epic 后会自动检测、导出并关闭窗口：\n"
+                f"  python scripts/export_epic_cookies.py --browser {kind} --cdp --fresh-profile --output epic-cookies.json"
             )
 
         if args.fresh_profile:
