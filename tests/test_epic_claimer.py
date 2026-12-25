@@ -452,5 +452,69 @@ class DaemonScheduleTests(unittest.TestCase):
         self.assertEqual(epic.compute_next_scheduled(now, []), 0)
 
 
+class DebugDumpTests(unittest.TestCase):
+    class FakePage:
+        def __init__(self, payload=b"\x89PNG\r\n\x1a\nfake"):
+            self.payload = payload
+            self.calls = []
+
+        def screenshot(self, path):
+            self.calls.append(path)
+            with open(path, "wb") as fh:
+                fh.write(self.payload)
+            return path
+
+    def test_dump_debug_writes_text_and_screenshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            page = self.FakePage()
+            logs = []
+            dbg = epic._dump_debug(
+                tmp, {"offer_id": "offer-12345678", "title": "Test Game"},
+                {"href": "https://store.epicgames.com/zh-CN/p/test", "readyState": "complete", "text": "页面文本 " * 2000},
+                suffix="-fail", page=page, log=logs.append)
+            self.assertTrue(dbg["text"].endswith("-fail.txt"))
+            self.assertTrue(dbg["screenshot"].endswith("-fail.png"))
+            self.assertEqual(len(page.calls), 1)
+            with open(dbg["text"], encoding="utf-8") as fh:
+                body = fh.read()
+            self.assertIn("title: Test Game", body)
+            self.assertIn("href: https://store.epicgames.com/zh-CN/p/test", body)
+            self.assertLess(len(body), 9000)  # 页面文本裁剪到 8000 字符
+            with open(dbg["screenshot"], "rb") as fh:
+                self.assertEqual(fh.read(), b"\x89PNG\r\n\x1a\nfake")
+            self.assertTrue(any("已保存失败现场" in line for line in logs))
+
+        res = epic.make_result({"offer_id": "x", "title": "T"}, "failed", "r", "d")
+        epic._attach_debug(res, {"text": "/tmp/a.txt", "screenshot": "/tmp/a.png"})
+        self.assertEqual(res["debug_text"], "/tmp/a.txt")
+        self.assertEqual(res["debug_screenshot"], "/tmp/a.png")
+        # 没有诊断信息时不附加字段
+        res2 = epic._attach_debug(epic.make_result({"offer_id": "x", "title": "T"}, "failed", "r", "d"), None)
+        self.assertNotIn("debug_screenshot", res2)
+
+    def test_dump_debug_without_page_still_saves_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dbg = epic._dump_debug(tmp, {"offer_id": "abc", "title": "T"}, {"text": "hello"}, suffix="-login")
+            self.assertTrue(os.path.isfile(dbg["text"]))
+            self.assertIsNone(dbg["screenshot"])
+            self.assertEqual(epic._dump_debug("", {"offer_id": "x"}, {}), {"text": None, "screenshot": None})
+
+    def test_prune_debug_keeps_newest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for i in range(6):
+                p = os.path.join(tmp, "f%d.txt" % i)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(str(i))
+                os.utime(p, (1000 + i, 1000 + i))
+                paths.append(p)
+            with open(os.path.join(tmp, "ignore.log"), "w", encoding="utf-8") as fh:
+                fh.write("keep")
+            epic._prune_debug(tmp, keep=2)
+            left = sorted(n for n in os.listdir(tmp) if n.endswith(".txt"))
+            self.assertEqual(left, ["f4.txt", "f5.txt"])
+            self.assertTrue(os.path.exists(os.path.join(tmp, "ignore.log")))
+
+
 if __name__ == "__main__":
     unittest.main()

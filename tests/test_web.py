@@ -228,13 +228,20 @@ class WebTests(BaseWebTest):
             self.assertEqual(code, 200, path)
             self.assertIn(needle, body.decode("utf-8"), path)
 
-        # fnOS 网关前缀 /app/epic-claimer（无尾斜杠时可把 index.html 里的相对路径解析到前缀根？页面为相对路径 + JS 计算 BASE）
-        code, _, raw = self.request("/app/epic-claimer")
-        self.assertEqual(code, 200)
-        self.assertIn("Epic 免费游戏", raw.decode("utf-8"))
-        code, _, raw = self.request("/app/epic-claimer/")
-        self.assertEqual(code, 200)
-        self.assertIn("app.js", raw.decode("utf-8"))
+        # fnOS 网关前缀 /app/epic-claimer：无论地址有没有尾斜杠，HTML 都要注入 <base href="/app/epic-claimer/">，
+        # 否则 index.html 里的相对路径 app.css / app.js 会被解析成 /app/app.css → 无样式、按钮无响应
+        for url in ("/app/epic-claimer", "/app/epic-claimer/"):
+            code, headers, raw = self.request(url)
+            self.assertEqual(code, 200, url)
+            html = raw.decode("utf-8")
+            self.assertIn("Epic 免费游戏", html)
+            self.assertIn('<base href="/app/epic-claimer/">', html, url)
+            self.assertIn("app.js", html)
+            self.assertIn("base-uri 'self'", headers.get("Content-Security-Policy", ""))
+            self.assertNotIn("base-uri 'none'", headers.get("Content-Security-Policy", ""))
+        # 根路径（本地预览 / 反代到根）注入 <base href="/">
+        code, _, raw = self.request("/")
+        self.assertIn('<base href="/">', raw.decode("utf-8"))
         code, data = self.get_json("/app/epic-claimer/api/overview")
         self.assertEqual(code, 200)
         self.assertTrue(data["ok"])
@@ -448,6 +455,78 @@ class WebTests(BaseWebTest):
         for removed in ("/api/auth/status", "/trim-web-app.js", "/api/overview-nope"):
             code, _, _ = self.request(removed)
             self.assertEqual(code, 404, removed)
+
+    def test_10_debug_files_and_log_download(self):
+        # 初始没有诊断文件 / 日志
+        code, data = self.get_json("/api/debug/files")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["files"], [])
+        code, _, _ = self.request("/api/logs/download")
+        self.assertEqual(code, 404)
+        code, _, _ = self.request("/api/debug/file?name=not-exist.png")
+        self.assertEqual(code, 404)
+
+        dbg_dir = os.path.join(self.cfg.data_dir, "debug")
+        os.makedirs(dbg_dir, exist_ok=True)
+        png = os.path.join(dbg_dir, "20261225-101500-abcdef12-fail.png")
+        with open(png, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\nfake")
+        txt = os.path.join(dbg_dir, "20261225-101500-abcdef12-fail.txt")
+        with open(txt, "w", encoding="utf-8") as fh:
+            fh.write("title: Test\n")
+        log_path = os.path.join(self.cfg.data_dir, "logs", "claimer.log")
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("line1\nline2\n")
+
+        code, data = self.get_json("/api/debug/files")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["total"], 2)
+        self.assertEqual([f["name"] for f in data["files"]], ["20261225-101500-abcdef12-fail.txt", "20261225-101500-abcdef12-fail.png"])
+        kinds = {f["name"]: f["kind"] for f in data["files"]}
+        self.assertEqual(kinds[png and os.path.basename(png)], "image")
+        self.assertEqual(kinds[os.path.basename(txt)], "text")
+
+        code, headers, body = self.request("/api/debug/file?name=20261225-101500-abcdef12-fail.png")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers.get("Content-Type"), "image/png")
+        self.assertTrue(body.startswith(b"\x89PNG"))
+        self.assertNotIn("attachment", headers.get("Content-Disposition", ""))
+        code, headers, body = self.request("/api/debug/file?name=20261225-101500-abcdef12-fail.png&download=1")
+        self.assertEqual(code, 200)
+        self.assertIn("attachment", headers.get("Content-Disposition", ""))
+        code, headers, body = self.request("/api/debug/file?name=20261225-101500-abcdef12-fail.txt")
+        self.assertEqual(code, 200)
+        self.assertIn("attachment", headers.get("Content-Disposition", ""))
+        self.assertEqual(body.decode("utf-8").strip(), "title: Test")
+        # 目录穿越被拒绝
+        for bad in ("..%2F..%2Fepic-claimer.env", "..", ""):
+            code, _, _ = self.request("/api/debug/file?name=" + bad)
+            self.assertEqual(code, 404, bad)
+
+        code, headers, body = self.request("/api/logs/download")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers.get("Content-Type"), "text/plain; charset=utf-8")
+        self.assertIn("attachment", headers.get("Content-Disposition", ""))
+        self.assertIn("claimer.log", headers.get("Content-Disposition", ""))
+        self.assertEqual(body.decode("utf-8").splitlines(), ["line1", "line2"])
+
+        # 清理，避免影响其他用例对 debug 文件的统计
+        os.remove(png)
+        os.remove(txt)
+        os.remove(log_path)
+
+    def test_11_gateway_base_from_env(self):
+        # 若飞牛网关把前缀剥掉后再转发，服务器仍可通过启动脚本导出的 EPIC_BASE_PATH 注入正确 <base>
+        with mock.patch.dict(os.environ, {"EPIC_BASE_PATH": "/app/epic-claimer"}):
+            code, _, raw = self.request("/")
+            self.assertEqual(code, 200)
+            self.assertIn('<base href="/app/epic-claimer/">', raw.decode("utf-8"))
+            code, _, raw = self.request("/index.html")
+            self.assertIn('<base href="/app/epic-claimer/">', raw.decode("utf-8"))
+        with mock.patch.dict(os.environ, {"EPIC_BASE_PATH": ""}):
+            code, _, raw = self.request("/")
+            self.assertIn('<base href="/">', raw.decode("utf-8"))
 
 
 class HelperTests(unittest.TestCase):

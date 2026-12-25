@@ -245,12 +245,17 @@ class CdpIntegrationTests(unittest.TestCase):
         self.assertEqual(entry["status"], "claimed", entry)
         self.assertEqual(entry["title"], "Mock Free Game")
         self.assertEqual(len(st.data["history"]), 1)
-        self.assertEqual(self.site.webhook_payloads, [])
+        # 默认开启领取成功通知：应发出一条 claim_success
+        self.assertEqual(len(self.site.webhook_payloads), 1)
+        self.assertEqual(self.site.webhook_payloads[0]["event"], "claim_success")
+        self.assertIn("领取成功", self.site.webhook_payloads[0]["message"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "debug")), "成功路径不应保存失败截图")
         # 第二次运行：已完成 → 不再打开浏览器，也不发通知
         rc2, st2 = self._run()
         self.assertEqual(rc2, 0)
         self.assertEqual(st2.data["last_run"]["status"], "all_done")
         self.assertEqual(len(st2.data["history"]), 1)
+        self.assertEqual(len(self.site.webhook_payloads), 1)
 
     def test_2_not_logged_in_notifies_webhook(self):
         self.site.login_ok = False
@@ -261,9 +266,15 @@ class CdpIntegrationTests(unittest.TestCase):
         self.assertIn("未登录", entry["reason"])
         self.assertEqual(len(self.site.webhook_payloads), 1)
         p = self.site.webhook_payloads[0]
-        self.assertEqual(p["event"], "claim_failed")
-        self.assertIn("领取失败", p["message"])
-        self.assertEqual(p["failures"][0]["title"], "Mock Free Game")
+        self.assertEqual(p["event"], "login_lost")
+        self.assertIn("登录", p["message"])
+        self.assertEqual(p["pending"][0], "Mock Free Game")
+        # 登录丢失也要保存现场截图与页面文本（便于后续优化）
+        debug_files = os.listdir(os.path.join(self.tmp, "debug"))
+        self.assertTrue(any(f.endswith("-login.txt") for f in debug_files), debug_files)
+        self.assertTrue(any(f.endswith("-login.png") and os.path.getsize(os.path.join(self.tmp, "debug", f)) > 1000
+                            for f in debug_files), debug_files)
+        self.assertTrue(str(entry.get("debug_screenshot", "")).endswith("-login.png"))
 
     def test_3_missing_button_fails_dumps_debug_and_notifies(self):
         self.site.mode = "no_button"
@@ -274,6 +285,9 @@ class CdpIntegrationTests(unittest.TestCase):
         self.assertIn("未找到下单", entry["reason"])
         debug_files = os.listdir(os.path.join(self.tmp, "debug"))
         self.assertTrue(any(f.endswith("-fail.txt") for f in debug_files), debug_files)
+        self.assertTrue(any(f.endswith("-fail.png") and os.path.getsize(os.path.join(self.tmp, "debug", f)) > 1000
+                            for f in debug_files), debug_files)
+        self.assertTrue(str(entry.get("debug_screenshot", "")).endswith("-fail.png"))
         self.assertEqual(len(self.site.webhook_payloads), 1)
         self.assertIn("未找到下单", self.site.webhook_payloads[0]["failures"][0]["reason"])
         # 冷却期内再次失败不重复通知

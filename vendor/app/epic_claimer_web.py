@@ -61,6 +61,22 @@ def web_dir(epic):
     return os.path.join(os.path.dirname(os.path.abspath(epic.__file__)), "ui")
 
 
+def gateway_base_path(request_path=""):
+    """统一网关子路径前缀（如 /app/epic-claimer）；独立运行 / 根路径返回 ""。
+
+    优先使用启动脚本导出的 EPIC_BASE_PATH（与 xiaomi-camera-viewer 的 CAM_BASE_PATH 相同做法），
+    其次根据请求原始路径是否带网关前缀推断。页面 HTML 会注入 <base href="<前缀>/">，
+    保证在 /app/epic-claimer（无尾斜杠）下 index.html 里的相对路径 app.css / app.js 也能正确解析。
+    """
+    env = (os.environ.get("EPIC_BASE_PATH") or os.environ.get("WEB_BASE_PATH") or "").strip()
+    if env.startswith("/") and env.strip("/"):
+        return "/" + env.strip("/")
+    for prefix in PREFIXES:
+        if request_path == prefix or request_path.startswith(prefix + "/"):
+            return prefix
+    return ""
+
+
 def _iso(epoch):
     if not epoch:
         return ""
@@ -410,6 +426,57 @@ class WebContext:
         except OSError as exc:
             return {"ok": False, "error": str(exc), "path": path, "lines": []}
 
+    def debug_dir(self):
+        return os.path.join(self.cfg.data_dir, "debug")
+
+    def logs_file_path(self):
+        return os.path.join(self.cfg.data_dir, "logs", "claimer.log")
+
+    def api_debug_files(self):
+        """列出失败截图与页面快照（data_dir/debug 下的 png / txt），供界面查看与下载。"""
+        d = self.debug_dir()
+        items = []
+        try:
+            for name in os.listdir(d):
+                if name.startswith("."):
+                    continue
+                p = os.path.join(d, name)
+                if not os.path.isfile(p):
+                    continue
+                ext = os.path.splitext(name)[1].lower()
+                if ext not in (".png", ".jpg", ".jpeg", ".txt", ".json"):
+                    continue
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                items.append({
+                    "name": name,
+                    "size": st.st_size,
+                    "mtime": _iso(st.st_mtime),
+                    "mtime_ts": st.st_mtime,
+                    "kind": "image" if ext in (".png", ".jpg", ".jpeg") else "text",
+                })
+        except OSError:
+            pass
+        items.sort(key=lambda x: x["mtime_ts"], reverse=True)
+        return {"ok": True, "dir": d, "files": items[:60], "total": len(items)}
+
+    def debug_file(self, name):
+        """返回 (path, content_type, filename)；名字只允许 debug 目录下的单层文件名。"""
+        base = os.path.basename(str(name or "").strip())
+        if not base or base in (".", ".."):
+            return None
+        d = os.path.realpath(self.debug_dir())
+        full = os.path.realpath(os.path.join(d, base))
+        if os.path.dirname(full) != d or not os.path.isfile(full):
+            return None
+        ctype = {
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".txt": "text/plain; charset=utf-8", ".json": "application/json; charset=utf-8",
+        }.get(os.path.splitext(base)[1].lower(), "application/octet-stream")
+        return full, ctype, base
+
     def api_settings_get(self):
         state = self.load_state()
         view = self.config_view()
@@ -620,7 +687,8 @@ def make_handler(ctx):
 
         def _route(self, method, head_only=False):
             parsed = urlparse(self.path)
-            path = parsed.path
+            raw_path = parsed.path
+            path = raw_path
             for prefix in PREFIXES:
                 if path == prefix:
                     path = "/"
@@ -632,9 +700,26 @@ def make_handler(ctx):
             try:
                 if method == "GET":
                     if path in STATIC_TYPES:
-                        return self._serve_static(*STATIC_TYPES[path], head_only=head_only)
+                        return self._serve_static(*STATIC_TYPES[path], head_only=head_only, raw_path=raw_path)
                     if path == "/api/health":
                         return self._json(200, {"ok": True, "app": ctx.epic.APP_NAME, "version": ctx.epic.APP_VERSION})
+                    if path == "/api/debug/files":
+                        return self._json(200, ctx.api_debug_files())
+                    if path == "/api/debug/file":
+                        found = ctx.debug_file((qs.get("name") or [""])[0])
+                        if not found:
+                            return self._json(404, {"ok": False, "error": "not found", "message": "诊断文件不存在"})
+                        full, ctype, name = found
+                        want_download = (qs.get("download") or [""])[0] in ("1", "true", "yes")
+                        inline = ctype.startswith("image/") and not want_download
+                        return self._serve_file(full, ctype, download_name=None if (inline and not want_download) else name,
+                                                inline=inline, head_only=head_only)
+                    if path == "/api/logs/download":
+                        full = ctx.logs_file_path()
+                        if not os.path.isfile(full):
+                            return self._json(404, {"ok": False, "error": "not found", "message": "日志文件还不存在"})
+                        return self._serve_file(full, "text/plain; charset=utf-8", download_name="claimer.log",
+                                                inline=False, head_only=head_only)
                     if path == "/api/overview":
                         return self._json(200, ctx.api_overview())
                     if path == "/api/history/free":
@@ -647,6 +732,9 @@ def make_handler(ctx):
                         return self._json(200, ctx.api_logs(int((qs.get("lines") or ["80"])[0] or 80)))
                     if path == "/api/settings":
                         return self._json(200, ctx.api_settings_get())
+                    if os.path.splitext(path)[1].lower() in (".js", ".css", ".svg", ".png", ".ico", ".map"):
+                        # 静态资源没命中时记一笔：多半是网关前缀下相对路径没解析对，方便排查页面「白屏 / 无样式」
+                        ctx.log(f"Web 静态资源 404: raw={raw_path} path={path}", "WARN")
                     return self._json(404, {"ok": False, "error": "not found", "path": path})
                 if method == "POST":
                     body = self._read_body()
@@ -670,7 +758,20 @@ def make_handler(ctx):
                 ctx.log.error(f"Web 接口异常 {method} {path}: {exc}\n{traceback.format_exc()}")
                 return self._json(500, {"ok": False, "error": "internal error"})
 
-        def _serve_static(self, filename, ctype, head_only=False):
+        def _serve_file(self, full, ctype, download_name=None, inline=True, head_only=False):
+            try:
+                with open(full, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                return self._json(404, {"ok": False, "error": "not found"})
+            extra = {"Cache-Control": "no-store"}
+            if download_name:
+                from urllib.parse import quote as _quote
+                disp = "inline" if inline else "attachment"
+                extra["Content-Disposition"] = f"{disp}; filename*=UTF-8''{_quote(download_name)}"
+            return self._send(200, data, ctype, extra=extra, head_only=head_only)
+
+        def _serve_static(self, filename, ctype, head_only=False, raw_path=""):
             full = os.path.join(web_dir(ctx.epic), filename)
             try:
                 with open(full, "rb") as fh:
@@ -679,10 +780,19 @@ def make_handler(ctx):
                 return self._json(500, {"ok": False, "error": "静态资源缺失，请重新安装应用"})
             extra = {}
             if filename.endswith(".html"):
+                # 飞牛统一网关把应用挂在 /app/epic-claimer 下且地址可能没有尾斜杠：
+                # 注入 <base href="<前缀>/"> 后，index.html 里的 app.css / app.js / favicon.svg 相对路径才会指向前缀根，
+                # 否则浏览器会把 app.css 解析成 /app/app.css → 页面无样式、按钮无响应（参考 xiaomi-camera-viewer）。
+                base = gateway_base_path(raw_path)
+                html = data.decode("utf-8")
+                if "<head>" in html:
+                    html = html.replace("<head>", f'<head>\n<base href="{base}/">', 1)
+                    data = html.encode("utf-8")
                 extra["Content-Security-Policy"] = (
                     "default-src 'self'; img-src 'self' https: data:; style-src 'self'; script-src 'self'; "
-                    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+                    "connect-src 'self'; base-uri 'self'; form-action 'none'; frame-ancestors 'self'"
                 )
+                extra["Cache-Control"] = "no-store"
             return self._send(200, data, ctype, extra=extra, head_only=head_only)
 
         def do_GET(self):

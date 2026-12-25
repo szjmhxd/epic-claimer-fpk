@@ -93,6 +93,7 @@ start_app() {
   # 飞牛统一网关默认走应用目录与 var 目录下的 app.sock（WEB_SOCKETS 留空即可）；不监听任何 TCP 端口。
   # 注意不在这里导出 WEB_HOST / WEB_PORT / WEB_SOCKETS / WEB_TCP，避免覆盖用户在 epic-claimer.env 里的设置。
   EPIC_CLAIMER_DATA_DIR="${DATA_DIR}" \
+    EPIC_BASE_PATH="${GATEWAY_PREFIX}" \
     TRIM_APPDEST="${APP_DIR}" \
     TRIM_PKGVAR="${DATA_DIR}" \
     TZ="${TZ:-Asia/Shanghai}" \

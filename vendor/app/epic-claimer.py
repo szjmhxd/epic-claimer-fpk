@@ -36,7 +36,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -586,6 +586,23 @@ class Page:
         except ValueError:
             return {"href": "", "title": "", "readyState": "", "text": ""}
 
+    def screenshot(self, path):
+        """用 CDP Page.captureScreenshot 保存当前页面的 PNG 截图（失败截图用于后续优化）。返回保存路径或 None。"""
+        try:
+            r = self.cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True}, timeout=20)
+            data = (r or {}).get("data") or ""
+            if not data:
+                self.log("失败截图为空（页面可能没有可绘制内容）", "WARN")
+                return None
+            raw = base64.b64decode(data)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(raw)
+            return path
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"保存失败截图失败（忽略）: {exc}", "WARN")
+            return None
+
     def goto(self, url, timeout=30):
         self.cdp.call("Page.enable", timeout=10)
         try:
@@ -884,17 +901,19 @@ def claim_one(page, game, cfg, log, dry_run=False, debug_dir=None):
     page.goto(url, timeout=max(10, cfg.int("PAGE_TIMEOUT", 45)))
     btn, snap, flags = _wait_for_button(page, cfg, log)
     if flags.get("not_logged_in"):
-        return make_result(game, "failed", "未登录 Epic 账号", "结算页跳转到登录页；请先在 Chrome 浏览器登录 epicgames.com", snap.get("text"))
+        res = make_result(game, "failed", "未登录 Epic 账号", "结算页跳转到登录页；请先在 Chrome 浏览器登录 epicgames.com", snap.get("text"))
+        return _attach_debug(res, _dump_debug(debug_dir, game, snap, suffix="-login", page=page, log=log))
     if flags.get("security_check"):
-        return make_result(game, "failed", "被安全验证拦截", "请在 Chrome 浏览器里打开 store.epicgames.com 看是否出现人机验证", snap.get("text"))
+        res = make_result(game, "failed", "被安全验证拦截", "请在 Chrome 浏览器里打开 store.epicgames.com 看是否出现人机验证", snap.get("text"))
+        return _attach_debug(res, _dump_debug(debug_dir, game, snap, suffix="-security", page=page, log=log))
     if flags.get("already_owned"):
         return make_result(game, "already_owned", "已在库中", "", "")
     if flags.get("unavailable"):
         return make_result(game, "unavailable_region", "当前账号所在地区不可领取", "", snap.get("text"))
     if not btn:
-        _dump_debug(debug_dir, game, snap, suffix="-fail")
-        return make_result(game, "failed", "结算页未找到下单/获取按钮",
-                           f"页面可能改版或被拦截（{snap.get('href') or '空页面'}）", snap.get("text"))
+        res = make_result(game, "failed", "结算页未找到下单/获取按钮",
+                          f"页面可能改版或被拦截（{snap.get('href') or '空页面'}）", snap.get("text"))
+        return _attach_debug(res, _dump_debug(debug_dir, game, snap, suffix="-fail", page=page, log=log))
 
     # 有同意条款勾选框时先勾选（没有就跳过）
     cb = page.find_unchecked_checkbox()
@@ -909,27 +928,71 @@ def claim_one(page, game, cfg, log, dry_run=False, debug_dir=None):
     log(f"  点击按钮「{btn.get('text')}」…")
     page.click_at(btn["x"], btn["y"])
     status, reason, detail, snap2 = _wait_for_order_result(page, cfg, log, btn)
-    if status == "failed":
-        _dump_debug(debug_dir, game, snap2, suffix="-fail")
+    dbg = _dump_debug(debug_dir, game, snap2, suffix="-fail", page=page, log=log) if status == "failed" else None
     log(f"  结果: {status} {reason} {('— ' + detail) if detail else ''}")
-    return make_result(game, status, reason, detail, (snap2 or {}).get("text") if status == "failed" else "")
+    res = make_result(game, status, reason, detail, (snap2 or {}).get("text") if status == "failed" else "")
+    return _attach_debug(res, dbg) if status == "failed" else res
 
 
-def _dump_debug(debug_dir, game, snap, suffix=""):
+def _prune_debug(debug_dir, keep=80):
+    """只保留 debug 目录里最新的 keep 个诊断文件（txt/png），避免长期运行占满磁盘。"""
+    try:
+        names = []
+        for name in os.listdir(debug_dir):
+            p = os.path.join(debug_dir, name)
+            if os.path.isfile(p) and os.path.splitext(name)[1].lower() in (".txt", ".png", ".jpg", ".json"):
+                try:
+                    names.append((os.path.getmtime(p), p))
+                except OSError:
+                    pass
+        names.sort(reverse=True)
+        for _mt, p in names[keep:]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _dump_debug(debug_dir, game, snap, suffix="", page=None, log=None):
+    """保存失败现场：页面文本快照（.txt）+ 页面截图（.png，需要传入 page）。返回 {"text": 路径, "screenshot": 路径}。"""
+    out = {"text": None, "screenshot": None}
     if not debug_dir:
-        return
+        return out
     try:
         os.makedirs(debug_dir, exist_ok=True)
-        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{game.get('offer_id', 'unknown')[:8]}{suffix}.txt"
-        path = os.path.join(debug_dir, name)
+        base = f"{time.strftime('%Y%m%d-%H%M%S')}-{str(game.get('offer_id') or 'unknown')[:8]}{suffix}"
+        path = os.path.join(debug_dir, base + ".txt")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(f"title: {game.get('title')}\n")
             fh.write(f"href: {snap.get('href')}\n")
-            fh.write(f"readyState: {snap.get('readyState')}\n\n")
+            fh.write(f"readyState: {snap.get('readyState')}\n")
+            fh.write(f"time: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
             fh.write((snap.get("text") or "")[:8000])
-        return path
+        out["text"] = path
+        if page is not None:
+            png = page.screenshot(os.path.join(debug_dir, base + ".png"))
+            if png:
+                out["screenshot"] = png
+        if log:
+            saved = [os.path.basename(p) for p in (out["text"], out["screenshot"]) if p]
+            log(f"  已保存失败现场: {debug_dir}/{', '.join(saved)}")
+        _prune_debug(debug_dir)
     except OSError:
-        return None
+        pass
+    return out
+
+
+def _attach_debug(res, dbg):
+    """把失败现场路径附到结果上（只写入 state / 界面 / 通知，方便后续定位）。"""
+    if not dbg:
+        return res
+    if dbg.get("text"):
+        res["debug_text"] = dbg["text"]
+    if dbg.get("screenshot"):
+        res["debug_screenshot"] = dbg["screenshot"]
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -991,6 +1054,8 @@ class State:
             "promo_end": game.get("end", prev.get("promo_end", "")),
             "updated_at": iso_local(now),
             "first_seen": prev.get("first_seen", iso_local(now)),
+            "debug_text": result.get("debug_text") or "",
+            "debug_screenshot": result.get("debug_screenshot") or "",
         }
         self.data["offers"][game["offer_id"]] = entry
         if result["status"] in ("claimed", "already_owned"):
@@ -1524,8 +1589,23 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
             reason, hint = reason_map.get(login_state, ("无法确认 Epic 登录态", login_detail))
             if check_only:
                 log(f"检查结果：CDP 可用，但 Epic 登录态异常 —— {reason}（{login_detail}）；--check 只做诊断，不记录状态、不发通知")
+                _dump_debug(debug_dir, {"offer_id": login_state, "title": "登录态异常：" + reason},
+                            page.snapshot() if page else {}, suffix="-login", page=page, log=log)
                 return 1
-            failures = [dict(make_result(g, "failed", reason, hint)) for g in pending]
+            # 登录丢失 / 安全验证时保存现场截图与页面文本，方便后续优化
+            try:
+                dbg = _dump_debug(debug_dir, {"offer_id": login_state, "title": "登录态异常：" + reason},
+                                  page.snapshot() if page else {}, suffix="-login", page=page, log=log)
+            except Exception:  # noqa: BLE001
+                dbg = {}
+            failures = []
+            for g in pending:
+                f = dict(make_result(g, "failed", reason, hint))
+                if dbg.get("screenshot"):
+                    f["debug_screenshot"] = dbg["screenshot"]
+                if dbg.get("text"):
+                    f["debug_text"] = dbg["text"]
+                failures.append(f)
             for g, f in zip(pending, failures):
                 state.record(g, f, now)
             alert = build_login_lost_payload(login_state, login_detail, pending, {"log_hint": log_hint})
@@ -1553,6 +1633,12 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
             state.save()
     except Exception as exc:  # noqa: BLE001
         log(f"领取流程异常: {exc}\n{traceback.format_exc()}", "ERROR")
+        try:
+            if page is not None:
+                _dump_debug(debug_dir, {"offer_id": "exception", "title": "领取流程异常"}, page.snapshot(),
+                            suffix="-exception", page=page, log=log)
+        except Exception:  # noqa: BLE001
+            pass
         attempted = {r["offer_id"] for r in results}
         for g in pending:
             if g["offer_id"] not in attempted:

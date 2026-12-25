@@ -723,3 +723,18 @@ a { color: var(--accent-text); }
 .mode-note svg { width: 14px; height: 14px; flex-shrink: 0; }
 .test-row { display: flex; gap: var(--space-2); flex-wrap: wrap; align-items: center; }
 .test-row .field { flex: 1 1 160px; min-width: 0; }
+/* ---------- 运行日志头部 / 失败截图与诊断文件 ---------- */
+.list-section-header.row-between { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.list-section-header.row-between .btn { min-height: 32px; padding: 0 var(--space-3); font-size: var(--text-footnote); }
+.debug-list .debug-item { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--separator); }
+.debug-list .debug-item:last-child { border-bottom: 0; }
+.debug-thumb-link { flex-shrink: 0; display: block; width: 96px; height: 60px; border-radius: var(--radius-sm); overflow: hidden; background: var(--fill); border: 1px solid var(--separator); }
+.debug-thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
+.debug-icon { flex-shrink: 0; width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-sm); background: var(--fill); color: var(--label-2); }
+.debug-icon svg { width: 20px; height: 20px; }
+.debug-name { color: var(--accent-text); text-decoration: none; }
+.debug-name:hover { text-decoration: underline; }
+@media (max-width: 640px) {
+  .debug-list .debug-item { flex-wrap: wrap; }
+  .debug-thumb-link { width: 80px; height: 52px; }
+}

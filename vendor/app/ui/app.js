@@ -73,6 +73,7 @@
       historyClaimed: null,
       notifications: null,
       logs: null,
+      debugFiles: null,
       settings: null
     },
     loading: {},
@@ -138,16 +139,21 @@
     try { return window.parent !== window; } catch (e) { return true; }
   }
 
-  // 独立页面：在新标签页打开当前飞牛统一网关地址（/app/epic-claimer/...），
+  // 独立页面：在新标签页打开当前飞牛统一网关地址（如 https://<NAS>/app/epic-claimer/#/notify），
   // 飞牛网关会校验同一浏览器的飞牛登录态，所以不需要端口、也不需要应用访问令牌。
   function openStandalone() {
+    var url = location.origin + BASE + (location.hash || ('#/' + state.tab));
     var a = document.createElement('a');
-    a.href = location.href;
+    a.href = url;
     a.target = '_blank';
     a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
     a.remove();
+  }
+
+  function fileUrl(name) {
+    return BASE + 'api/debug/file?name=' + encodeURIComponent(name);
   }
 
   function api(path, options) {
@@ -290,7 +296,7 @@
   function needEndpoints(tab) {
     if (tab === 'free') return ['overview'];
     if (tab === 'history') return ['historyFree', 'historyClaimed'];
-    if (tab === 'notify') return ['notifications', 'logs'];
+    if (tab === 'notify') return ['notifications', 'logs', 'debugFiles'];
     if (tab === 'settings') return ['settings'];
     return [];
   }
@@ -300,13 +306,22 @@
     if (name === 'historyFree') return api('history/free');
     if (name === 'historyClaimed') return api('history/claimed');
     if (name === 'notifications') return api('notifications');
-    if (name === 'logs') return api('logs?lines=80');
+    if (name === 'logs') return api('logs?lines=120');
+    if (name === 'debugFiles') return api('debug/files');
     if (name === 'settings') return api('settings');
     return Promise.reject(new Error('未知接口'));
   }
 
   function loadTab(tab, silent) {
     var names = needEndpoints(tab);
+    // 直接打开非「免费」页签（如独立页面链接 #/notify）时也补拉一次 overview，侧栏底部计划信息才不会一直停在「正在读取计划…」
+    if (tab !== 'free' && !state.data.overview) {
+      fetchEndpoint('overview').then(function (data) {
+        state.data.overview = data;
+        syncClock(data);
+        renderShell();
+      }).catch(function () { /* 侧栏底部信息失败不影响当前页 */ });
+    }
     if (!silent) {
       state.loading[tab] = true;
       state.errors[tab] = '';
@@ -373,9 +388,9 @@
     clear(actions);
     actions.appendChild(el('button', {
       type: 'button', class: 'btn btn--tinted btn--compact',
-      title: '在新标签页独立打开本页面（飞牛登录态自动复用）',
+      title: '在新标签页独立打开本页面（走飞牛统一网关，飞牛登录态自动复用）',
       'aria-label': '独立页面打开', onclick: openStandalone
-    }, icon('external'), el('span', { class: 'btn-label', text: '独立页面' })));
+    }, icon('external'), el('span', { class: 'btn-label', text: '独立页面打开' })));
     if (tab === 'free') {
       var busy = o && o.daemon && (o.daemon.run_state === 'running' || o.daemon.run_state === 'queued');
       var preview = o && o.daemon && o.daemon.active === false;
@@ -813,14 +828,51 @@
     }
 
     // 运行日志
-    out.push(el('h2', { class: 'list-section-header', text: '运行日志' }));
+    out.push(el('div', { class: 'list-section-header row-between' },
+      el('span', { text: '运行日志' }),
+      el('a', { class: 'btn btn--plain btn--compact', href: BASE + 'api/logs/download', download: 'claimer.log', title: '下载完整日志文件 claimer.log' },
+        '下载完整日志')));
     if (!logs || !logs.lines || !logs.lines.length) {
       out.push(el('div', { class: 'card' },
         el('p', { class: 't-subhead t-secondary', text: logs && logs.exists === false ? '日志文件还未生成，守护进程运行后会出现。' : '暂时没有日志内容。' }),
         logs ? el('p', { class: 'form-hint', text: logs.path }) : null));
     } else {
-      out.push(el('pre', { class: 'log-block', tabindex: '0', 'aria-label': '最近 80 行运行日志', text: logs.lines.join('\n') }));
-      out.push(el('p', { class: 'form-hint', text: '显示最近 ' + logs.lines.length + ' 行 · 日志文件 ' + logs.path }));
+      out.push(el('pre', { class: 'log-block', tabindex: '0', 'aria-label': '最近 120 行运行日志', text: logs.lines.join('\n') }));
+      out.push(el('p', { class: 'form-hint', text: '显示最近 ' + logs.lines.length + ' 行 · 日志文件 ' + logs.path + ' · 可用上方「下载完整日志」导出' }));
+    }
+    if (logs && logs.exists && logs.lines && logs.lines.length && state.tab === 'notify') {
+      // 保留手动刷新入口：立即重新拉取日志与界面数据
+      var refreshLogsBtn = el('button', { type: 'button', class: 'btn btn--plain btn--compact', onclick: function () { loadTab('notify', false); } },
+        icon('refresh'), '刷新日志');
+      out.push(el('div', { class: 'test-row' }, refreshLogsBtn));
+    }
+
+    // 失败截图 / 诊断文件（领取失败时自动保存页面文本 + 截图，方便后续优化）
+    var dbg = state.data.debugFiles || {};
+    var files = dbg.files || [];
+    out.push(el('h2', { class: 'list-section-header', text: '失败截图与页面快照（' + (dbg.total || files.length) + '）' }));
+    if (!files.length) {
+      out.push(el('div', { class: 'card' },
+        el('p', { class: 't-subhead t-secondary', text: '暂无诊断文件。领取失败、登录丢失或被安全验证拦截时，会自动保存当时的页面文本快照和 PNG 截图到应用数据目录 debug/，刷新后出现在这里。' }),
+        el('p', { class: 'form-hint', text: dbg.dir || '' })));
+    } else {
+      var debugRows = files.slice(0, 24).map(function (f) {
+        var isImg = f.kind === 'image';
+        var url = fileUrl(f.name);
+        var kb = f.size >= 1024 ? (f.size / 1024).toFixed(0) + ' KB' : (f.size || 0) + ' B';
+        return el('div', { class: 'debug-item' },
+          isImg
+            ? el('a', { class: 'debug-thumb-link', href: url, target: '_blank', rel: 'noopener', title: '在新标签页查看原图' },
+                el('img', { class: 'debug-thumb', src: url, alt: '失败截图 ' + f.name, loading: 'lazy' }))
+            : el('span', { class: 'debug-icon', 'aria-hidden': 'true' }, icon('info')),
+          el('div', { class: 'row-main' },
+            el('a', { class: 'row-title debug-name', href: url, target: '_blank', rel: 'noopener', text: f.name }),
+            el('span', { class: 'row-sub', text: fmtDateTime(f.mtime) + ' · ' + kb + (isImg ? ' · PNG 截图（点击看原图）' : ' · 页面文本快照')})),
+          el('a', { class: 'btn btn--plain btn--compact', href: url + '&download=1', download: f.name, title: '下载该诊断文件' }, '下载')
+        );
+      });
+      out.push(el('div', { class: 'list debug-list' }, debugRows));
+      out.push(el('p', { class: 'form-hint', text: '共 ' + (dbg.total || files.length) + ' 个文件，显示最新 ' + Math.min(24, files.length) + ' 个 · 目录 ' + (dbg.dir || 'debug/') + '（自动保留最新 80 个）' }));
     }
 
     setChildren(view, out);
