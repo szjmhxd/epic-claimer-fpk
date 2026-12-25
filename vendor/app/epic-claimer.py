@@ -36,7 +36,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -199,10 +199,18 @@ DEFAULTS = {
     "CLAIM_TIMEOUT": "75",                   # 点击下单后等待订单结果的秒数
     "PAGE_TIMEOUT": "45",                    # 打开页面 / 等待按钮出现的秒数
     "MAX_CLAIMS_PER_RUN": "0",               # 单次最多尝试领取几个（0 = 不限）
-    "WEBHOOK_URL": "",                       # Webhook Hub 会话静态接收 URL（含 Token），留空则不发通知
+    "WEBHOOK_URL": "",                       # 统一通知渠道：Webhook Hub 会话接收 URL（含 Token），留空则不发通知
+    "WEBHOOK_SPECIAL_URL": "",               # 特殊渠道：登录丢失 / 无法访问等事件的独立接收 URL（额外发送）
     "WEBHOOK_TIMEOUT": "10",
-    "NOTIFY_COOLDOWN_HOURS": "12",           # 同一失败原因的通知冷却时间（小时）
-    "NOTIFY_SUCCESS": "0",                   # 置 1 时领取成功也发一条 Webhook 消息
+    "NOTIFY_COOLDOWN_HOURS": "12",           # 同一事件 / 失败原因的通知冷却时间（小时）
+    "NOTIFY_SUCCESS": "1",                   # 事件「领取成功」是否通知统一渠道
+    "NOTIFY_FAILURE": "1",                   # 事件「领取失败」是否通知统一渠道
+    "NOTIFY_LOGIN_LOST": "1",                # 事件「登录丢失」是否通知统一渠道
+    "NOTIFY_UNREACHABLE": "1",               # 事件「无法访问」（Epic 接口 / Chrome CDP）是否通知统一渠道
+    "NOTIFY_SPECIAL_LOGIN_LOST": "1",        # 「登录丢失」是否同时走特殊渠道（需配置 WEBHOOK_SPECIAL_URL）
+    "NOTIFY_SPECIAL_UNREACHABLE": "1",       # 「无法访问」是否同时走特殊渠道（需配置 WEBHOOK_SPECIAL_URL）
+    "HEARTBEAT_ENABLED": "1",                # 守护进程定时向统一渠道发心跳（需配置 WEBHOOK_URL）
+    "HEARTBEAT_INTERVAL_MIN": "5",           # 心跳间隔（分钟）
     "DRY_RUN": "0",                          # 置 1 等价于 --dry-run
     "DAEMON_START_DELAY_SEC": "15",          # 守护进程启动后首次运行前等待秒数
     "WEB_HOST": "127.0.0.1",                 # 内嵌 Web 管理界面监听地址（0.0.0.0 可局域网/Tailscale 直连）
@@ -1032,13 +1040,14 @@ def remember_offers(state, games, now=None, keep=400):
             catalog.pop(key, None)
 
 
-def record_notification(state, payload, ok, note="", now=None, keep=60):
+def record_notification(state, payload, ok, note="", now=None, keep=60, channel="统一"):
     """把一次通知尝试记入 state.notifications，供界面「通知」页展示。"""
     now = now or now_local()
     item = {
         "time": iso_local(now),
         "event": payload.get("event") or "unknown",
         "level": payload.get("level") or "info",
+        "channel": channel,
         "message": truncate(payload.get("message") or "", 400),
         "ok": bool(ok),
         "note": note,
@@ -1111,11 +1120,52 @@ class Runner:
 
 
 # ---------------------------------------------------------------------------
-# Webhook Hub 通知
+# Webhook Hub 通知（多事件 + 统一渠道 + 特殊渠道）
 # ---------------------------------------------------------------------------
+EVENT_LABELS = {
+    "claim_success": "领取成功",
+    "claim_failed": "领取失败",
+    "login_lost": "登录丢失",
+    "unreachable": "无法访问",
+    "heartbeat": "心跳",
+    "test": "测试",
+}
+# 统一渠道上可按事件单独开关（对应 epic-claimer.env 里的布尔键）
+EVENT_SWITCH_KEYS = {
+    "claim_success": "NOTIFY_SUCCESS",
+    "claim_failed": "NOTIFY_FAILURE",
+    "login_lost": "NOTIFY_LOGIN_LOST",
+    "unreachable": "NOTIFY_UNREACHABLE",
+}
+# 特殊渠道上可按事件单独开关（需配置 WEBHOOK_SPECIAL_URL）
+SPECIAL_EVENT_SWITCH_KEYS = {
+    "login_lost": "NOTIFY_SPECIAL_LOGIN_LOST",
+    "unreachable": "NOTIFY_SPECIAL_UNREACHABLE",
+}
+
+
+def event_label(event):
+    return EVENT_LABELS.get(event or "", event or "未知")
+
+
 def webhook_signature(failures):
     items = sorted({f"{f.get('offer_id', '')}:{f.get('reason', '')}" for f in failures})
     return "|".join(items)[:500]
+
+
+def _base_payload(event, level, message, now=None, **extra):
+    now = now or now_local()
+    payload = {
+        "source": APP_NAME,
+        "app": f"{APP_NAME}/{APP_VERSION}",
+        "event": event,
+        "level": level,
+        "message": truncate(message, 1500),
+        "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "host": socket.gethostname(),
+    }
+    payload.update(extra)
+    return payload
 
 
 def build_failure_payload(failures, run_info, now=None):
@@ -1123,45 +1173,108 @@ def build_failure_payload(failures, run_info, now=None):
     names = "；".join(f"{f.get('title', '?')}（{f.get('reason') or '未知原因'}）" for f in failures[:6])
     extra = f" 等 {len(failures)} 个" if len(failures) > 6 else ""
     message = f"Epic 免费游戏领取失败：{names}{extra}。时间 {now.strftime('%Y-%m-%d %H:%M:%S')}，详情见 NAS 日志 {run_info.get('log_hint', '')}"
-    return {
-        "source": APP_NAME,
-        "app": f"{APP_NAME}/{APP_VERSION}",
-        "event": "claim_failed",
-        "level": "error",
-        "message": truncate(message, 1500),
-        "time": now.strftime("%Y-%m-%d %H:%M:%S"),
-        "host": socket.gethostname(),
-        "failures": [
+    return _base_payload(
+        "claim_failed", "error", message, now,
+        failures=[
             {"offer_id": f.get("offer_id"), "title": f.get("title"), "reason": f.get("reason"), "detail": truncate(f.get("detail", ""), 200)}
             for f in failures[:20]
         ],
-        "total_failures": len(failures),
-    }
+        total_failures=len(failures),
+    )
 
 
 def build_success_payload(results, now=None):
     now = now or now_local()
     claimed = [r.get("title") for r in results if r.get("status") == "claimed"]
     message = "Epic 免费游戏领取成功：" + "、".join(claimed) if claimed else "Epic 免费游戏检查完成：没有需要新领取的游戏"
-    return {
-        "source": APP_NAME,
-        "app": f"{APP_NAME}/{APP_VERSION}",
-        "event": "claim_success",
-        "level": "info",
-        "message": truncate(message, 1000),
-        "time": now.strftime("%Y-%m-%d %H:%M:%S"),
-        "host": socket.gethostname(),
-        "claimed": claimed,
+    return _base_payload("claim_success", "info", message, now, claimed=claimed)
+
+
+def build_login_lost_payload(login_state, detail, pending, run_info, now=None):
+    """Epic 登录态丢失（未登录 / 被人机验证拦截）。"""
+    now = now or now_local()
+    if login_state == "security_check":
+        reason = "Epic 安全验证拦截"
+        hint = "在飞牛「Chrome 浏览器」里打开 https://store.epicgames.com 手动通过一次人机验证"
+    else:
+        reason = "未登录 Epic 账号"
+        hint = "在飞牛「Chrome 浏览器」里打开 https://www.epicgames.com 重新登录一次 Epic 账号"
+    titles = [g.get("title") or "?" for g in (pending or [])[:6]]
+    message = (
+        f"Epic 登录已丢失（{reason}）：{hint}。"
+        + (f"待领取 {len(pending)} 个：{'、'.join(titles)}。" if pending else "")
+        + f"时间 {now.strftime('%Y-%m-%d %H:%M:%S')}，详情见 NAS 日志 {run_info.get('log_hint', '')}"
+    )
+    return _base_payload(
+        "login_lost", "error", message, now,
+        login_state=login_state or "not_logged_in",
+        reason=reason,
+        hint=hint,
+        detail=truncate(detail or "", 300),
+        pending=titles,
+    )
+
+
+def build_unreachable_payload(kind, title, detail, pending, run_info, now=None):
+    """无法访问：Epic 免费游戏接口请求失败 / Chrome 浏览器 CDP 不可达等。"""
+    now = now or now_local()
+    titles = [g.get("title") or "?" for g in (pending or [])[:6]]
+    message = (
+        f"Epic 免费游戏领取无法访问：{title}（{truncate(detail or '未知错误', 160)}）。"
+        + (f"待领取 {len(pending)} 个：{'、'.join(titles)}。" if pending else "")
+        + f"时间 {now.strftime('%Y-%m-%d %H:%M:%S')}，详情见 NAS 日志 {run_info.get('log_hint', '')}"
+    )
+    return _base_payload(
+        "unreachable", "error", message, now,
+        kind=kind or "unknown",
+        title=title or "未知目标",
+        detail=truncate(detail or "", 300),
+        pending=titles,
+    )
+
+
+def build_heartbeat_payload(cfg, state, now=None, uptime_s=None):
+    """心跳：daemon 周期性发送，Webhook Hub 用「最近 N 分钟没有心跳 → 通知」做失联监测。"""
+    now = now or now_local()
+    lr = state.data.get("last_run") or {} if state is not None else {}
+    hb = state.data.get("heartbeat") or {} if state is not None else {}
+    last_txt = ""
+    if lr.get("time"):
+        last_txt = f"，最近检查 {lr.get('time')}（{lr.get('status') or '未知状态'}）"
+    message = f"Epic 领取器心跳：运行正常（{APP_NAME} {APP_VERSION}，主机 {socket.gethostname()}）{last_txt}"
+    extra = {
+        "version": APP_VERSION,
+        "heartbeat": True,
+        "interval_min": max(1, cfg.int("HEARTBEAT_INTERVAL_MIN", 5)) if cfg is not None else 5,
+        "last_run_status": lr.get("status") or "",
+        "last_run_time": lr.get("time") or "",
+        "beat_count": int(hb.get("count") or 0) + 1,
     }
+    if uptime_s is not None:
+        extra["uptime_s"] = round(float(uptime_s), 1)
+    return _base_payload("heartbeat", "info", message, now, **extra)
 
 
-def post_webhook(cfg, payload, log):
-    url = (cfg.get("WEBHOOK_URL") or "").strip()
+def build_test_payload(event="test", now=None):
+    """界面/命令行测试消息；event 可指定为某个真实事件以验证 Webhook Hub 路由规则。"""
+    now = now or now_local()
+    if event in ("claim_success", "claim_failed", "login_lost", "unreachable", "heartbeat"):
+        message = f"【测试】Epic 免费游戏{EVENT_LABELS.get(event, event)}通知（模拟消息，不是真实领取结果）"
+        return _base_payload(event, "info", message, now, test=True)
+    return _base_payload(
+        "test", "info",
+        "Epic 免费游戏领取器 Webhook 测试消息（不是真正的领取结果）",
+        now, test=True,
+    )
+
+
+def post_webhook(cfg, payload, log, url=None, channel="统一"):
+    url = (url if url is not None else cfg.get("WEBHOOK_URL") or "").strip()
     if not url:
-        log("未配置 WEBHOOK_URL，跳过 Webhook Hub 通知", "WARN")
+        log("未配置 Webhook 接收 URL，跳过 Webhook Hub 通知", "WARN")
         return False
     if not url.lower().startswith(("http://", "https://")):
-        log("WEBHOOK_URL 不是合法的 http(s) 地址，跳过通知", "WARN")
+        log("Webhook 接收 URL 不是合法的 http(s) 地址，跳过通知", "WARN")
         return False
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = Request(
@@ -1178,38 +1291,148 @@ def post_webhook(cfg, payload, log):
         with _HTTP_OPENER.open(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "replace")[:200]
             ok = 200 <= resp.status < 300
-            log(f"Webhook Hub 通知{'成功' if ok else '失败'}（HTTP {resp.status}，{mask_secret(url)}）")
+            log(f"Webhook Hub {channel}渠道通知{'成功' if ok else '失败'}（{event_label(payload.get('event'))}，HTTP {resp.status}，{mask_secret(url)}）")
             return ok
     except Exception as exc:  # noqa: BLE001
-        log(f"Webhook Hub 通知失败（{mask_secret(url)}）: {exc}", "WARN")
+        log(f"Webhook Hub {channel}渠道通知失败（{event_label(payload.get('event'))}，{mask_secret(url)}）: {exc}", "WARN")
         return False
 
 
-def notify_failures(cfg, state, failures, run_info, log, force=False):
-    if not failures:
-        return
-    url = (cfg.get("WEBHOOK_URL") or "").strip()
-    payload = build_failure_payload(failures, run_info)
-    if not url:
-        log("未配置 WEBHOOK_URL：失败通知只写本地日志（可在 epic-claimer.env 配置后生效）", "WARN")
-        record_notification(state, payload, False, note="未配置 WEBHOOK_URL，未发送")
-        return
-    sig = webhook_signature(failures)
-    cooldown = max(0, cfg.int("NOTIFY_COOLDOWN_HOURS", 12)) * 3600
+def _event_switch_on(cfg, key, default=True):
+    """配置里没有该键时按默认开启处理（兼容直接用 Config() 构造的精简配置/旧 env 文件）。"""
+    if not key:
+        return False
+    if key not in cfg:
+        return default
+    return cfg.bool(key)
+
+
+def notify_targets(cfg, event, is_test=False):
+    """按事件返回要发送的 [(渠道名, URL)]，考虑各事件独立开关与特殊渠道。"""
+    targets = []
+    unified = (cfg.get("WEBHOOK_URL") or "").strip()
+    special = (cfg.get("WEBHOOK_SPECIAL_URL") or "").strip()
+    key = EVENT_SWITCH_KEYS.get(event)
+    skey = SPECIAL_EVENT_SWITCH_KEYS.get(event)
+    if is_test:
+        if unified:
+            targets.append(("统一", unified))
+        if special and skey is not None:
+            targets.append(("特殊", special))
+        return targets
+    if unified and (event == "heartbeat" or key is None or _event_switch_on(cfg, key)):
+        targets.append(("统一", unified))
+    if special and skey is not None and _event_switch_on(cfg, skey):
+        targets.append(("特殊", special))
+    return targets
+
+
+def deliver_notification(cfg, state, payload, log, force=False, note="已发送", cooldown_key=None, cooldown=True):
+    """按事件路由把 payload 发到统一 / 特殊渠道，记录通知历史，返回整体是否至少一个成功。
+
+    - 未开启的事件：只记本地日志（不发通知），返回 False。
+    - 冷却：同一 cooldown_key（默认 event + 消息摘要）在 NOTIFY_COOLDOWN_HOURS 内不重复推送。
+    """
+    event = payload.get("event") or "unknown"
+    is_test = bool(payload.get("test"))
+    targets = notify_targets(cfg, event, is_test=is_test)
+    if not is_test and event not in ("test", "heartbeat") and not (_event_switch_on(cfg, EVENT_SWITCH_KEYS.get(event, "")) or (
+        (cfg.get("WEBHOOK_SPECIAL_URL") or "").strip() and SPECIAL_EVENT_SWITCH_KEYS.get(event) and _event_switch_on(cfg, SPECIAL_EVENT_SWITCH_KEYS[event])
+    )):
+        log(f"事件「{event_label(event)}」的通知开关均已关闭，仅写本地记录", "INFO")
+        record_notification(state, payload, False, note="该事件通知开关已关闭，未发送")
+        return False
+    if not targets:
+        unified_on = _event_switch_on(cfg, EVENT_SWITCH_KEYS.get(event, "")) if event in EVENT_SWITCH_KEYS else True
+        if not (cfg.get("WEBHOOK_URL") or "").strip() and not (cfg.get("WEBHOOK_SPECIAL_URL") or "").strip():
+            log("未配置 Webhook 接收 URL：通知只写本地日志（可在界面「设置」或 epic-claimer.env 配置）", "WARN")
+            record_notification(state, payload, False, note="未配置 Webhook 接收 URL，未发送")
+        elif event in ("heartbeat",) and not (cfg.get("WEBHOOK_URL") or "").strip():
+            log("未配置 WEBHOOK_URL，跳过心跳发送", "WARN")
+        elif not unified_on and event in EVENT_SWITCH_KEYS:
+            log(f"事件「{event_label(event)}」的统一渠道开关已关闭，仅写本地记录")
+            record_notification(state, payload, False, note="统一渠道该事件开关已关闭，未发送")
+        else:
+            log(f"事件「{event_label(event)}」没有可用的通知渠道，仅写本地记录", "WARN")
+            record_notification(state, payload, False, note="没有可用的通知渠道，未发送")
+        return False
+
     now_ts = time.time()
-    last = float(state.data["notify"].get(sig) or 0)
-    if not force and cooldown and now_ts - last < cooldown:
-        log(f"相同失败 {int((now_ts - last) // 60)} 分钟前已通知过，冷却期内不再重复推送")
-        record_notification(state, payload, False, note="相同失败仍在通知冷却期内，未重复推送")
-        return
-    ok = post_webhook(cfg, payload, log)
-    record_notification(state, payload, ok, note="已发送" if ok else "发送失败（网络或 Webhook 返回错误）")
-    if ok:
-        state.data["notify"][sig] = now_ts
-        # 只保留最近 100 条通知去重记录
-        if len(state.data["notify"]) > 100:
-            for k in sorted(state.data["notify"], key=lambda k: state.data["notify"][k])[:-100]:
-                state.data["notify"].pop(k, None)
+    if cooldown and not is_test and event != "heartbeat":
+        sig = (cooldown_key or event + ":" + str(payload.get("message") or "")[:120])[:200]
+        s = f"{event}:{sig}"
+        cooldown_sec = max(0, cfg.int("NOTIFY_COOLDOWN_HOURS", 12)) * 3600
+        last = float((state.data.get("notify") or {}).get(s) or 0)
+        if not force and cooldown_sec and now_ts - last < cooldown_sec:
+            log(f"事件「{event_label(event)}」{int((now_ts - last) // 60)} 分钟前已通知过，冷却期内不再重复推送")
+            record_notification(state, payload, False, note="仍在通知冷却期内，未重复推送")
+            return False
+        ck = s
+    else:
+        ck = None
+
+    any_ok = False
+    for channel, url in targets:
+        ok = post_webhook(cfg, payload, log, url=url, channel=channel)
+        record_notification(state, payload, ok, note=(f"{note}（{channel}渠道）" if ok else f"发送失败（{channel}渠道）"), channel=channel)
+        any_ok = any_ok or ok
+    if any_ok and ck:
+        bucket = state.data.setdefault("notify", {})
+        bucket[ck] = now_ts
+        if len(bucket) > 100:
+            for k in sorted(bucket, key=lambda k: bucket[k])[:-100]:
+                bucket.pop(k, None)
+    return any_ok
+
+
+def notify_failures(cfg, state, failures, run_info, log, force=False):
+    """领取失败事件（兼容旧调用）。"""
+    if not failures:
+        return False
+    payload = build_failure_payload(failures, run_info)
+    return deliver_notification(cfg, state, payload, log, force=force, cooldown_key=webhook_signature(failures))
+
+
+def clear_alert_cooldowns(state):
+    """领取恢复正常后清掉登录丢失 / 无法访问的冷却，下一次异常能立刻告警。"""
+    bucket = state.data.get("notify") or {}
+    for k in list(bucket):
+        if k.startswith(("login_lost:", "unreachable:")):
+            bucket.pop(k, None)
+
+
+def maybe_send_heartbeat(cfg, state, log, runner=None, force=False):
+    """按 HEARTBEAT_INTERVAL_MIN 发心跳到统一渠道；返回是否发送成功。"""
+    if not force:
+        if not _event_switch_on(cfg, "HEARTBEAT_ENABLED"):
+            return False
+        if not (cfg.get("WEBHOOK_URL") or "").strip():
+            return False
+    interval = max(1, cfg.int("HEARTBEAT_INTERVAL_MIN", 5)) * 60
+    hb = state.data.setdefault("heartbeat", {})
+    now_ts = time.time()
+    last = float(hb.get("last_sent_ts") or 0)
+    if not force and last and now_ts - last < interval - 5:
+        return False
+    uptime = (now_ts - runner.started_at) if runner is not None else None
+    payload = build_heartbeat_payload(cfg, state, uptime_s=uptime)
+    targets = notify_targets(cfg, "heartbeat")
+    any_ok = False
+    for channel, url in targets:
+        ok = post_webhook(cfg, payload, log, url=url, channel=channel)
+        any_ok = any_ok or ok
+    hb["last_attempt_ts"] = now_ts
+    hb["last_attempt"] = iso_local()
+    hb["last_sent_ts"] = now_ts if any_ok else last
+    if any_ok:
+        hb["last_ok"] = iso_local()
+        hb["last_error"] = ""
+        hb["count"] = int(hb.get("count") or 0) + 1
+    else:
+        hb["last_error"] = "发送失败（Webhook Hub 不可达或返回错误）"
+    hb["interval_min"] = max(1, cfg.int("HEARTBEAT_INTERVAL_MIN", 5))
+    state.save()
+    return any_ok
 
 
 # ---------------------------------------------------------------------------
@@ -1218,14 +1441,16 @@ def notify_failures(cfg, state, failures, run_info, log, force=False):
 def run_once(cfg, state, log, dry_run=False, check_only=False):
     started = time.time()
     now = now_local()
+    log_hint = os.path.join(cfg.data_dir, "logs")
     log(f"===== 开始检查 Epic 免费游戏（{now.strftime('%Y-%m-%d %H:%M:%S')}）{' [dry-run]' if dry_run else ''} =====")
 
+    log_hint = os.path.join(cfg.data_dir, "logs")
     try:
         payload = fetch_free_games(cfg)
     except Exception as exc:  # noqa: BLE001
         log(f"获取 Epic 免费游戏列表失败: {exc}", "ERROR")
-        failures = [{"offer_id": "epic-api", "title": "Epic 免费游戏接口", "reason": "免费游戏列表接口请求失败", "detail": str(exc)}]
-        notify_failures(cfg, state, failures, {"log_hint": os.path.join(cfg.data_dir, "logs")}, log)
+        alert = build_unreachable_payload("epic_api", "Epic 免费游戏列表接口", str(exc), [], {"log_hint": log_hint})
+        deliver_notification(cfg, state, alert, log, cooldown_key="epic_api")
         state.data["last_run"] = {"time": iso_local(now), "status": "api_error", "error": str(exc), "duration_s": round(time.time() - started, 1)}
         state.data["next_retry_ts"] = time.time() + max(5, cfg.int("RETRY_COOLDOWN_MIN", 180)) * 60
         state.save()
@@ -1274,7 +1499,10 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
             return 1
         for g, f in zip(pending, failures):
             state.record(g, f, now)
-        _finish_run(cfg, state, log, started, results, failures, "browser_unreachable")
+        alert = build_unreachable_payload(
+            "chrome_cdp", "飞牛「Chrome 浏览器」CDP", f"{cdp_base()}：{exc}", pending, {"log_hint": log_hint}
+        )
+        _finish_run(cfg, state, log, started, results, failures, "browser_unreachable", alert=alert)
         return 1
 
     debug_dir = os.path.join(cfg.data_dir, "debug")
@@ -1299,7 +1527,8 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
             failures = [dict(make_result(g, "failed", reason, hint)) for g in pending]
             for g, f in zip(pending, failures):
                 state.record(g, f, now)
-            _finish_run(cfg, state, log, started, results, failures, login_state)
+            alert = build_login_lost_payload(login_state, login_detail, pending, {"log_hint": log_hint})
+            _finish_run(cfg, state, log, started, results, failures, login_state, alert=alert)
             return 1
 
         if check_only:
@@ -1339,7 +1568,7 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
     return 1 if failures else 0
 
 
-def _finish_run(cfg, state, log, started, results, failures, status):
+def _finish_run(cfg, state, log, started, results, failures, status, alert=None):
     now_ts = time.time()
     pending_retry = [r for r in results if r["status"] not in ("claimed", "already_owned", "unavailable_region", "dry_run")]
     state.data["last_run"] = {
@@ -1350,14 +1579,19 @@ def _finish_run(cfg, state, log, started, results, failures, status):
         "duration_s": round(now_ts - started, 1),
     }
     state.data["next_retry_ts"] = (now_ts + max(5, cfg.int("RETRY_COOLDOWN_MIN", 180)) * 60) if (pending_retry or failures) else 0
-    notify_failures(cfg, state, failures, {"log_hint": os.path.join(cfg.data_dir, "logs")}, log)
-    if cfg.bool("NOTIFY_SUCCESS") and any(r["status"] == "claimed" for r in results):
-        payload = build_success_payload(results)
-        if not (cfg.get("WEBHOOK_URL") or "").strip():
-            record_notification(state, payload, False, note="未配置 WEBHOOK_URL，未发送")
-        else:
-            ok = post_webhook(cfg, payload, log)
-            record_notification(state, payload, ok, note="已发送" if ok else "发送失败（网络或 Webhook 返回错误）")
+    if alert is not None:
+        # 登录丢失 / 无法访问：按事件分类发往统一渠道与（可选）特殊渠道
+        key = alert.get("kind") or alert.get("login_state") or status
+        deliver_notification(cfg, state, alert, log, cooldown_key=str(key))
+    else:
+        notify_failures(cfg, state, failures, {"log_hint": os.path.join(cfg.data_dir, "logs")}, log)
+        if not failures:
+            clear_alert_cooldowns(state)
+        if any(r["status"] == "claimed" for r in results):
+            payload = build_success_payload(results)
+            deliver_notification(cfg, state, payload, log, cooldown_key=webhook_signature([{
+                "offer_id": r.get("offer_id"), "reason": "claimed", "title": r.get("title")
+            } for r in results if r.get("status") == "claimed"]))
     claimed = [r["title"] for r in results if r["status"] == "claimed"]
     owned = [r["title"] for r in results if r["status"] == "already_owned"]
     log(
@@ -1411,6 +1645,11 @@ def daemon_loop(cfg, log, runner=None):
             runner.wake.clear()
             state = State.load(state_path)
             now_ts = time.time()
+            # 心跳：按 HEARTBEAT_INTERVAL_MIN 定时发往统一渠道（Webhook Hub 用「超时没心跳」判断失联）
+            try:
+                maybe_send_heartbeat(cfg, state, log, runner)
+            except Exception as exc:  # noqa: BLE001
+                log(f"发送心跳异常（忽略并继续）: {exc}", "WARN")
             run_times = cfg.run_times()
             # 计划时间被界面修改过：按新时间重算下一次计划运行
             rt_sig = ",".join(f"{h:02d}:{m:02d}" for h, m in run_times)
@@ -1481,7 +1720,9 @@ def print_status(cfg, state, log):
     print(f"{APP_NAME} {APP_VERSION}")
     print(f"数据目录: {cfg.data_dir}")
     print(f"配置文件: {cfg.env_file}（{'存在' if os.path.exists(cfg.env_file) else '未创建，使用默认值'}）")
-    print(f"CDP: {cdp_base()}  Webhook: {mask_secret(cfg.get('WEBHOOK_URL'))}")
+    print(f"CDP: {cdp_base()}  统一 Webhook: {mask_secret(cfg.get('WEBHOOK_URL'))}  特殊 Webhook: {mask_secret(cfg.get('WEBHOOK_SPECIAL_URL'))}")
+    hb = state.data.get("heartbeat") or {}
+    print(f"心跳: {'开启' if cfg.bool('HEARTBEAT_ENABLED') else '关闭'}（每 {max(1, cfg.int('HEARTBEAT_INTERVAL_MIN', 5))} 分钟）  上次成功: {hb.get('last_ok') or '从未'}")
     print(f"每日计划: {cfg.get('RUN_TIMES')}  重试冷却: {cfg.get('RETRY_COOLDOWN_MIN')} 分钟")
     lr = state.data.get("last_run") or {}
     print(f"上次运行: {lr.get('time', '从未')}  状态: {lr.get('status', '-')}")
@@ -1507,7 +1748,9 @@ def main(argv=None):
     ap.add_argument("--daemon", action="store_true", help="常驻守护：按 RUN_TIMES 计划与失败重试冷却自动运行")
     ap.add_argument("--dry-run", action="store_true", help="只走到下单按钮，不真正点击下单")
     ap.add_argument("--status", action="store_true", help="显示配置与本地状态摘要")
-    ap.add_argument("--test-webhook", action="store_true", help="向 WEBHOOK_URL 发一条测试消息")
+    ap.add_argument("--test-webhook", nargs="?", const="test", default=None, metavar="EVENT",
+                    help="向 Webhook 发一条测试消息；可指定事件 claim_success / claim_failed / login_lost / unreachable / heartbeat / test")
+    ap.add_argument("--heartbeat", action="store_true", help="立即向统一渠道发送一次心跳")
     ap.add_argument("--web", action="store_true", help="只启动 Web 管理界面（不运行领取守护，用于本地预览/调试）")
     ap.add_argument("--web-host", default="", help="--web 模式监听地址（默认 127.0.0.1）")
     ap.add_argument("--web-port", default="", help="--web 模式监听端口（默认 39393）")
@@ -1530,15 +1773,18 @@ def main(argv=None):
         return 0
 
     if args.test_webhook:
-        payload = {
-            "source": APP_NAME, "app": f"{APP_NAME}/{APP_VERSION}", "event": "test", "level": "info",
-            "message": "Epic 免费游戏领取器 Webhook 测试消息（不是真正的领取失败）",
-            "time": now_local().strftime("%Y-%m-%d %H:%M:%S"), "host": socket.gethostname(),
-        }
-        ok = post_webhook(cfg, payload, log)
+        payload = build_test_payload(args.test_webhook)
         state = State.load(state_path)
-        record_notification(state, payload, ok, note="已发送（--test-webhook）" if ok else "发送失败（--test-webhook）")
+        ok = deliver_notification(
+            cfg, state, payload, log, force=True,
+            note="已发送（--test-webhook）" if True else "发送失败（--test-webhook）",
+        )
         state.save()
+        return 0 if ok else 1
+
+    if args.heartbeat:
+        state = State.load(state_path)
+        ok = maybe_send_heartbeat(cfg, state, log, None, force=True)
         return 0 if ok else 1
 
     if args.daemon:

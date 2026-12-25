@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -328,10 +329,12 @@ class NotifyTests(unittest.TestCase):
         self.cfg["NOTIFY_COOLDOWN_HOURS"] = "12"
         self.state = epic.State(os.path.join(self.tmp.name, "state.json"))
         self.payloads = []
+        self.calls = []
         self._orig_post = epic.post_webhook
 
-        def fake_post(cfg, payload, log):
+        def fake_post(cfg, payload, log, **kwargs):
             self.payloads.append(payload)
+            self.calls.append({"url": kwargs.get("url"), "channel": kwargs.get("channel")})
             return True
 
         epic.post_webhook = fake_post
@@ -358,6 +361,85 @@ class NotifyTests(unittest.TestCase):
         self.cfg["WEBHOOK_URL"] = ""
         epic.notify_failures(self.cfg, self.state, [{"offer_id": "o1", "title": "T", "reason": "x"}], {}, self.log)
         self.assertEqual(self.payloads, [])
+
+    def test_event_payload_builders(self):
+        lost = epic.build_login_lost_payload("not_logged_in", "redirect /id/login", [{"title": "T1"}], {"log_hint": "logs"})
+        self.assertEqual(lost["event"], "login_lost")
+        self.assertEqual(lost["login_state"], "not_logged_in")
+        self.assertIn("登录已丢失", lost["message"])
+        sec = epic.build_login_lost_payload("security_check", "captcha", [], {})
+        self.assertEqual(sec["reason"], "Epic 安全验证拦截")
+        un = epic.build_unreachable_payload("chrome_cdp", "Chrome 浏览器 CDP", "conn refused", [{"title": "T1"}], {"log_hint": "logs"})
+        self.assertEqual(un["event"], "unreachable")
+        self.assertEqual(un["kind"], "chrome_cdp")
+        self.assertIn("无法访问", un["message"])
+        test_ev = epic.build_test_payload("claim_failed")
+        self.assertEqual(test_ev["event"], "claim_failed")
+        self.assertTrue(test_ev["test"])
+        self.assertIn("测试", test_ev["message"])
+
+    def test_special_channel_only_for_alert_events(self):
+        self.cfg["WEBHOOK_SPECIAL_URL"] = "http://127.0.0.1:1/hook/epic-claimer-alert/tok"
+        # 领取失败只走统一渠道
+        epic.notify_failures(self.cfg, self.state, [{"offer_id": "o1", "title": "T1", "reason": "超时"}], {}, self.log)
+        self.assertEqual([c["channel"] for c in self.calls], ["统一"])
+        # 登录丢失：统一 + 特殊
+        self.calls.clear()
+        lost = epic.build_login_lost_payload("not_logged_in", "x", [], {})
+        ok = epic.deliver_notification(self.cfg, self.state, lost, self.log)
+        self.assertTrue(ok)
+        self.assertEqual([c["channel"] for c in self.calls], ["统一", "特殊"])
+        self.assertEqual(self.calls[1]["url"], "http://127.0.0.1:1/hook/epic-claimer-alert/tok")
+        records = self.state.data["notifications"]
+        self.assertEqual(records[-1]["channel"], "特殊")
+        self.assertEqual(records[-1]["event"], "login_lost")
+
+    def test_event_switches_control_unified_and_special(self):
+        self.cfg["WEBHOOK_SPECIAL_URL"] = "http://127.0.0.1:1/hook/epic-claimer-alert/tok"
+        self.cfg["NOTIFY_FAILURE"] = "0"
+        epic.notify_failures(self.cfg, self.state, [{"offer_id": "o1", "title": "T1", "reason": "超时"}], {}, self.log)
+        self.assertEqual(self.payloads, [])
+        self.assertIn("开关已关闭", self.state.data["notifications"][-1]["note"])
+        # 登录丢失：统一关闭、特殊开启 → 只走特殊
+        self.cfg["NOTIFY_LOGIN_LOST"] = "0"
+        lost = epic.build_login_lost_payload("not_logged_in", "x", [], {})
+        epic.deliver_notification(self.cfg, self.state, lost, self.log)
+        self.assertEqual([c["channel"] for c in self.calls], ["特殊"])
+        # 两者都关闭 → 不发
+        self.calls.clear()
+        self.cfg["NOTIFY_SPECIAL_LOGIN_LOST"] = "0"
+        epic.deliver_notification(self.cfg, self.state, lost, self.log)
+        self.assertEqual(self.calls, [])
+
+    def test_heartbeat_send_and_interval(self):
+        state = self.state
+        self.cfg["HEARTBEAT_INTERVAL_MIN"] = "5"
+        ok = epic.maybe_send_heartbeat(self.cfg, state, self.log, force=True)
+        self.assertTrue(ok)
+        self.assertEqual(len(self.payloads), 1)
+        self.assertEqual(self.payloads[0]["event"], "heartbeat")
+        self.assertIn("Epic 领取器心跳", self.payloads[0]["message"])
+        self.assertEqual(state.data["heartbeat"]["count"], 1)
+        self.assertTrue(state.data["heartbeat"]["last_ok"])
+        # 冷却期内普通调用不再发
+        self.assertFalse(epic.maybe_send_heartbeat(self.cfg, state, self.log))
+        self.assertEqual(len(self.payloads), 1)
+        # 到期后会再发
+        state.data["heartbeat"]["last_sent_ts"] = time.time() - 6 * 60
+        self.assertTrue(epic.maybe_send_heartbeat(self.cfg, state, self.log))
+        self.assertEqual(len(self.payloads), 2)
+        self.assertEqual(state.data["heartbeat"]["count"], 2)
+        # 关闭开关后不再发
+        self.cfg["HEARTBEAT_ENABLED"] = "0"
+        state.data["heartbeat"]["last_sent_ts"] = 0
+        self.assertFalse(epic.maybe_send_heartbeat(self.cfg, state, self.log))
+        self.assertEqual(len(self.payloads), 2)
+
+    def test_clear_alert_cooldowns(self):
+        now_ts = time.time()
+        self.state.data["notify"] = {"login_lost:not_logged_in": now_ts, "unreachable:chrome_cdp": now_ts, "claim_failed:x": now_ts}
+        epic.clear_alert_cooldowns(self.state)
+        self.assertEqual(list(self.state.data["notify"].keys()), ["claim_failed:x"])
 
 
 class DaemonScheduleTests(unittest.TestCase):
