@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+epic-claimer 内嵌 Web 管理界面服务（纯 Python 标准库 http.server）。
+
+- 与领取守护进程同进程运行（daemon_loop 里 start_servers(...)）；也可用 `epic-claimer.py --web` 单独预览界面。
+- 同时监听 TCP（默认 127.0.0.1:39393，可用 WEB_HOST / WEB_PORT 覆盖）与 fnOS 桌面网关使用的 unix socket
+  （${TRIM_APPDEST}/app.sock、${TRIM_PKGVAR}/app.sock，可用 WEB_SOCKETS 覆盖），支持 fnOS 反向代理前缀
+  /app/epic-claimer。
+- 只提供只读状态接口 + 3 个受限写接口：立即领取（排队给守护进程）、发送测试通知（写一条记录）、保存设置
+  （只允许白名单键写回 epic-claimer.env）。
+"""
+
+import atexit
+import json
+import os
+import socket
+import socketserver
+import threading
+import time
+import traceback
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, HTTPServer
+from socketserver import ThreadingMixIn
+try:  # Windows 的 socketserver 没有 UnixStreamServer（仅影响本地开发/测试，fnOS 上可用）
+    from socketserver import UnixStreamServer
+except ImportError:  # pragma: no cover
+    UnixStreamServer = None
+from urllib.parse import parse_qs, urlparse
+
+DEFAULT_WEB_PORT = 39393
+MAX_BODY_BYTES = 64 * 1024
+PREFIXES = ("/app/epic-claimer",)
+STATIC_TYPES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+}
+STATUS_TEXT = {
+    "pending": "待领取",
+    "claimed": "已领取",
+    "already_owned": "已在库",
+    "failed": "领取失败",
+    "unavailable_region": "所在地区不可领",
+    "dry_run": "试运行未点击",
+    "skipped": "已跳过",
+    "missed": "已错过",
+    "upcoming": "即将免费",
+}
+CLAIMED_LIKE = ("claimed", "already_owned")
+MAX_RUN_TIMES = 12
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+def web_dir(epic):
+    return os.path.join(os.path.dirname(os.path.abspath(epic.__file__)), "ui")
+
+
+def _iso(epoch):
+    if not epoch:
+        return ""
+    return datetime.fromtimestamp(float(epoch)).astimezone().isoformat(timespec="seconds")
+
+
+def normalize_run_times(value):
+    """把界面输入的 "09:20, 21:20" 规范成 "09:20,21:20"；非法抛 ValueError。"""
+    if isinstance(value, (list, tuple)):
+        parts = [str(v).strip() for v in value]
+    else:
+        parts = [p.strip() for p in str(value or "").replace("，", ",").replace(";", ",").split(",")]
+    out = []
+    for part in parts:
+        if not part:
+            continue
+        bits = part.split(":")
+        if len(bits) != 2 or not bits[0].isdigit() or not bits[1].isdigit():
+            raise ValueError(f"时间格式应为 HH:MM（24 小时制），无法识别「{part}」")
+        hh, mm = int(bits[0]), int(bits[1])
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"时间超出范围：「{part}」")
+        out.append(f"{hh:02d}:{mm:02d}")
+    out = sorted(set(out))
+    if not out:
+        raise ValueError("至少填写一个每日检查时间，例如 09:20,21:20")
+    if len(out) > MAX_RUN_TIMES:
+        raise ValueError(f"每日检查时间最多 {MAX_RUN_TIMES} 个")
+    return ",".join(out)
+
+
+def upcoming_runs(epic, now_dt, run_times, count=5):
+    """列出接下来 count 次计划运行（epoch 列表，升序）。"""
+    out = []
+    if not run_times:
+        return out
+    now_ts = now_dt.timestamp()
+    day = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    for _ in range(15):
+        for hh, mm in run_times:
+            ts = day.replace(hour=hh, minute=mm).timestamp()
+            if ts > now_ts + 1:
+                out.append(ts)
+        if len(out) >= count:
+            break
+        day = day + timedelta(days=1)
+    return sorted(out)[:count]
+
+
+def store_url(slug):
+    if slug:
+        return f"https://store.epicgames.com/zh-CN/p/{slug}"
+    return "https://store.epicgames.com/zh-CN/free-games"
+
+
+def _round_matches(entry, game):
+    if not entry:
+        return False
+    prev_end = entry.get("promo_end") or ""
+    cur_end = game.get("end") or ""
+    return (not prev_end) or (not cur_end) or prev_end == cur_end
+
+
+def enrich_game(epic, state, game, now_ts, upcoming=False):
+    """给免费游戏条目附上「本软件是否已领取 / 失败原因 / 剩余时间」等状态字段。"""
+    entry = (state.data.get("offers") or {}).get(game.get("offer_id") or "") or {}
+    status = "pending"
+    reason, detail, updated_at = "", "", ""
+    if _round_matches(entry, game) and entry.get("status") in ("claimed", "already_owned", "failed", "unavailable_region"):
+        status = entry["status"]
+        reason, detail, updated_at = entry.get("reason") or "", entry.get("detail") or "", entry.get("updated_at") or ""
+    end_epoch = game.get("end_epoch")
+    start_epoch = game.get("start_epoch")
+    if upcoming:
+        status = "upcoming"
+    elif status in ("pending", "failed") and end_epoch and float(end_epoch) < now_ts:
+        status = "missed"
+    item = {
+        "offer_id": game.get("offer_id"),
+        "namespace": game.get("namespace"),
+        "title": game.get("title"),
+        "slug": game.get("slug") or "",
+        "description": game.get("description") or "",
+        "image": game.get("image") or "",
+        "start": game.get("start") or "",
+        "end": game.get("end") or "",
+        "start_epoch": float(start_epoch) if start_epoch else None,
+        "end_epoch": float(end_epoch) if end_epoch else None,
+        "remaining_seconds": max(0, int(float(end_epoch) - now_ts)) if end_epoch else None,
+        "starts_in_seconds": max(0, int(float(start_epoch) - now_ts)) if start_epoch else None,
+        "status": status,
+        "status_text": STATUS_TEXT.get(status, status),
+        "reason": reason,
+        "detail": epic.truncate(detail, 200),
+        "updated_at": updated_at,
+        "claimed_by_app": status == "claimed",
+        "store_url": store_url(game.get("slug")),
+    }
+    return item
+
+
+# ---------------------------------------------------------------------------
+# Web 上下文：共享持久的实时免费列表缓存（60 秒）
+# ---------------------------------------------------------------------------
+class WebContext:
+    def __init__(self, epic, cfg, log, runner=None):
+        self.epic = epic
+        self.cfg = cfg
+        self.log = log
+        self.runner = runner
+        self.state_path = os.path.join(cfg.data_dir, "state.json")
+        self.lock = threading.Lock()
+        self.live_cache = {"ts": 0.0, "current": [], "upcoming": [], "error": "", "ok": False}
+
+    # ---- 数据读取 ----
+    def load_state(self):
+        return self.epic.State.load(self.state_path)
+
+    def free_games(self, state, force=False):
+        """优先实时拉取 Epic 免费列表（缓存 60s）；失败时回退到 state.last_offers。"""
+        now_ts = time.time()
+        with self.lock:
+            cache = dict(self.live_cache)
+            need = force or (now_ts - cache["ts"] > 60) or not cache["ts"]
+        if need:
+            try:
+                payload = self.epic.fetch_free_games(self.cfg, timeout=12)
+                games = self.epic.parse_free_games(payload, self.epic.now_local())
+                fresh = {"ts": now_ts, "current": games["current"], "upcoming": games["upcoming"], "error": "", "ok": True}
+            except Exception as exc:  # noqa: BLE001
+                fresh = {"ts": now_ts, "current": cache.get("current") or [], "upcoming": cache.get("upcoming") or [], "error": str(exc), "ok": False}
+            with self.lock:
+                self.live_cache = fresh
+            cache = fresh
+        source = "live" if cache.get("ok") else "cache"
+        cur, up = cache.get("current") or [], cache.get("upcoming") or []
+        if not cur and not up:
+            last = state.data.get("last_offers") or {}
+            cur, up = last.get("current") or [], last.get("upcoming") or []
+            source = "state" if (cur or up) else "none"
+        return cur, up, source, cache.get("error") or ""
+
+    # ---- 序列化 ----
+    def lean_last_run(self, state):
+        lr = state.data.get("last_run") or {}
+        results = []
+        for r in lr.get("results") or []:
+            st = r.get("status") or ""
+            results.append({
+                "offer_id": r.get("offer_id"), "title": r.get("title"),
+                "status": "pending" if st == "dry_run" else st,
+                "status_text": STATUS_TEXT.get(st, st),
+                "reason": r.get("reason") or "", "detail": self.epic.truncate(r.get("detail") or "", 200),
+            })
+        return {
+            "time": lr.get("time") or "",
+            "status": lr.get("status") or "",
+            "trigger": lr.get("trigger") or "",
+            "trigger_text": lr.get("trigger_text") or "",
+            "failures": int(lr.get("failures") or 0),
+            "duration_s": lr.get("duration_s"),
+            "results": results,
+            "error": lr.get("error") or "",
+            "pending": lr.get("pending"),
+        }
+
+    def config_view(self):
+        cfg = self.cfg
+        url = (cfg.get("WEBHOOK_URL") or "").strip()
+        return {
+            "run_times": [f"{h:02d}:{m:02d}" for h, m in cfg.run_times()],
+            "retry_cooldown_min": cfg.int("RETRY_COOLDOWN_MIN", 180),
+            "notify_cooldown_hours": cfg.int("NOTIFY_COOLDOWN_HOURS", 12),
+            "notify_success": cfg.bool("NOTIFY_SUCCESS"),
+            "dry_run": cfg.bool("DRY_RUN"),
+            "claim_timeout": cfg.int("CLAIM_TIMEOUT", 75),
+            "page_timeout": cfg.int("PAGE_TIMEOUT", 45),
+            "webhook_configured": bool(url),
+            "webhook_masked": self.epic.mask_secret(url),
+            "cdp_base": self.epic.cdp_base(),
+            "country": cfg.get("COUNTRY", "CN"),
+            "locale": cfg.get("LOCALE", "zh-CN"),
+        }
+
+    def schedule_view(self, state):
+        epic = self.epic
+        now_dt = epic.now_local()
+        now_ts = time.time()
+        rt = self.cfg.run_times()
+        upcoming = upcoming_runs(epic, now_dt, rt, 5)
+        nxt = float(state.data.get("next_run_ts") or 0)
+        if not nxt or nxt < now_ts - 1:
+            # 守护进程未运行或刚修改设置：按计划时间推算展示
+            nxt = upcoming[0] if upcoming else 0
+        retry = float(state.data.get("next_retry_ts") or 0)
+        return {
+            "next_run_at": nxt or None,
+            "next_run_iso": _iso(nxt) if nxt else "",
+            "upcoming_runs": [{"epoch": ts, "iso": _iso(ts)} for ts in upcoming],
+            "next_retry_at": retry if retry > now_ts else None,
+            "next_retry_iso": _iso(retry) if retry > now_ts else "",
+        }
+
+    # ---- 接口实现 ----
+    def api_overview(self):
+        state = self.load_state()
+        now_ts = time.time()
+        cur, up, source, live_error = self.free_games(state)
+        current = [enrich_game(self.epic, state, g, now_ts) for g in cur]
+        upcoming = [enrich_game(self.epic, state, g, now_ts, upcoming=True) for g in up]
+        counts = {
+            "current": len(current),
+            "claimed": sum(1 for g in current if g["status"] in CLAIMED_LIKE),
+            "pending": sum(1 for g in current if g["status"] == "pending"),
+            "failed": sum(1 for g in current if g["status"] == "failed"),
+            "upcoming": len(upcoming),
+        }
+        run_state = self.runner.status() if self.runner else "idle"
+        return {
+            "ok": True,
+            "app": {"name": self.epic.APP_NAME, "version": self.epic.APP_VERSION},
+            "now": self.epic.iso_local(),
+            "now_epoch": now_ts,
+            "daemon": {"active": self.runner is not None, "pid": os.getpid() if self.runner else None, "run_state": run_state},
+            "config": self.config_view(),
+            "schedule": self.schedule_view(state),
+            "offers_source": source,
+            "offers_error": live_error,
+            "offers_updated_at": (state.data.get("last_offers") or {}).get("time") or "",
+            "current": current,
+            "upcoming": upcoming,
+            "counts": counts,
+            "last_run": self.lean_last_run(state),
+            "manual": state.data.get("manual") or {},
+        }
+
+    def api_history_free(self, limit=200):
+        state = self.load_state()
+        now_ts = time.time()
+        items = []
+        for key, it in (state.data.get("offers_seen") or {}).items():
+            game = dict(it)
+            # 历史条目里用不到「即将免费」状态：按开始/结束时间与本地记录判断
+            start_epoch = game.get("start_epoch")
+            upcoming = bool(start_epoch and float(start_epoch) > now_ts)
+            row = enrich_game(self.epic, state, game, now_ts, upcoming=upcoming)
+            row["key"] = key
+            items.append(row)
+        items.sort(key=lambda r: (r.get("end_epoch") or r.get("start_epoch") or 0), reverse=True)
+        total = len(items)
+        return {"ok": True, "total": total, "limit": limit, "items": items[:limit]}
+
+    def api_history_claimed(self):
+        state = self.load_state()
+        seen = {}
+        for it in (state.data.get("offers_seen") or {}).values():
+            if it.get("offer_id") and not seen.get(it["offer_id"]):
+                seen[it["offer_id"]] = it
+        items = []
+        for h in reversed(state.data.get("history") or []):
+            info = seen.get(h.get("offer_id") or "") or {}
+            st = h.get("status") or "claimed"
+            items.append({
+                "offer_id": h.get("offer_id"),
+                "title": h.get("title") or info.get("title") or "",
+                "image": info.get("image") or "",
+                "slug": info.get("slug") or "",
+                "store_url": store_url(info.get("slug") or ""),
+                "status": st,
+                "status_text": "新领取" if st == "claimed" else "当时已在库",
+                "time": h.get("time") or "",
+                "promo_end": h.get("promo_end") or "",
+            })
+        return {"ok": True, "total": len(items), "items": items}
+
+    def api_notifications(self):
+        state = self.load_state()
+        last_run = self.lean_last_run(state)
+        recent = list(reversed(state.data.get("notifications") or []))
+        recent_failures = [r for r in last_run["results"] if r["status"] == "failed"]
+        return {
+            "ok": True,
+            "webhook_configured": self.config_view()["webhook_configured"],
+            "webhook_masked": self.config_view()["webhook_masked"],
+            "notify_cooldown_hours": self.cfg.int("NOTIFY_COOLDOWN_HOURS", 12),
+            "notify_success": self.cfg.bool("NOTIFY_SUCCESS"),
+            "recent": recent,
+            "cooldown_entries": len(state.data.get("notify") or {}),
+            "last_run": last_run,
+            "recent_failures": recent_failures,
+        }
+
+    def api_logs(self, lines=80):
+        try:
+            lines = max(1, min(300, int(lines)))
+        except (TypeError, ValueError):
+            lines = 80
+        path = os.path.join(self.cfg.data_dir, "logs", "claimer.log")
+        if not os.path.exists(path):
+            return {"ok": True, "exists": False, "path": path, "lines": []}
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as fh:
+                fh.seek(max(0, size - 96 * 1024))
+                raw = fh.read().decode("utf-8", "replace")
+            out = raw.splitlines()[-lines:]
+            return {"ok": True, "exists": True, "path": path, "lines": out}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc), "path": path, "lines": []}
+
+    def api_settings_get(self):
+        state = self.load_state()
+        view = self.config_view()
+        view["run_times_text"] = ",".join(view["run_times"])
+        view["schedule"] = self.schedule_view(state)
+        view["env_file"] = self.cfg.env_file
+        view["ok"] = True
+        return view
+
+    def api_settings_save(self, payload):
+        epic = self.epic
+        if not isinstance(payload, dict):
+            return 400, {"ok": False, "message": "请求格式错误", "errors": {}}
+        errors, updates = {}, {}
+        if "run_times" in payload:
+            try:
+                updates["RUN_TIMES"] = normalize_run_times(payload.get("run_times"))
+            except ValueError as exc:
+                errors["run_times"] = str(exc)
+
+        def int_field(field, env_key, lo, hi, label):
+            if field not in payload:
+                return
+            raw = payload.get(field)
+            try:
+                val = int(str(raw).strip())
+                if not (lo <= val <= hi):
+                    raise ValueError
+                updates[env_key] = str(val)
+            except (TypeError, ValueError):
+                errors[field] = f"{label}应为 {lo}–{hi} 的整数"
+
+        int_field("retry_cooldown_min", "RETRY_COOLDOWN_MIN", 5, 10080, "失败重试间隔（分钟）")
+        int_field("notify_cooldown_hours", "NOTIFY_COOLDOWN_HOURS", 0, 720, "通知冷却（小时）")
+        int_field("claim_timeout", "CLAIM_TIMEOUT", 20, 600, "下单等待超时（秒）")
+        int_field("page_timeout", "PAGE_TIMEOUT", 10, 300, "页面加载超时（秒）")
+        for field, env_key, label in (("notify_success", "NOTIFY_SUCCESS", "领取成功通知"), ("dry_run", "DRY_RUN", "试运行模式")):
+            if field in payload:
+                updates[env_key] = "1" if bool(payload.get(field)) else "0"
+        if payload.get("clear_webhook"):
+            updates["WEBHOOK_URL"] = None
+        else:
+            raw_url = (payload.get("webhook_url") or "").strip()
+            if raw_url:
+                if any(c in raw_url for c in " \t\r\n") or not raw_url.lower().startswith(("http://", "https://")):
+                    errors["webhook_url"] = "接收 URL 应以 http:// 或 https:// 开头，且不能包含空白字符"
+                else:
+                    updates["WEBHOOK_URL"] = raw_url
+        if errors:
+            return 400, {"ok": False, "message": "请修正标红的项目后再保存", "errors": errors}
+        if not updates:
+            return 200, {"ok": True, "message": "没有需要保存的修改", "settings": self.api_settings_get()}
+        try:
+            epic.update_env_file(self.cfg.env_file, updates)
+        except OSError as exc:
+            return 500, {"ok": False, "message": f"写入配置失败：{exc}", "errors": {}}
+        fresh = epic.Config.load(self.cfg.data_dir)
+        for key in epic.DEFAULTS:
+            self.cfg[key] = fresh[key]
+        epic.configure_cdp(self.cfg)
+        if self.runner is not None:
+            self.runner.wake.set()
+        self.log(f"Web 设置已保存：{', '.join(sorted(k for k, v in updates.items() if v is not None))}" + ("（清除 WEBHOOK_URL）" if updates.get("WEBHOOK_URL", "") is None and "WEBHOOK_URL" in updates else ""))
+        return 200, {"ok": True, "message": "已保存并立即生效", "settings": self.api_settings_get()}
+
+    def api_action_run_now(self, payload):
+        if self.runner is None:
+            return 409, {"ok": False, "message": "当前是界面预览模式（--web），没有运行领取守护进程，无法立即执行"}
+        dry = bool((payload or {}).get("dry_run"))
+        if self.runner.trigger_run(dry_run=dry):
+            self.log("Web 界面请求立即领取" + ("（试运行）" if dry else ""))
+            return 200, {"ok": True, "queued": True, "message": "已开始检查并领取，稍后自动刷新结果"}
+        return 409, {"ok": False, "message": "已有领取任务正在执行或排队中，请稍候"}
+
+    def api_action_test_webhook(self):
+        epic = self.epic
+        payload = {
+            "source": epic.APP_NAME, "app": f"{epic.APP_NAME}/{epic.APP_VERSION}", "event": "test", "level": "info",
+            "message": "Epic 免费游戏领取器 Webhook 测试消息（不是真正的领取失败）",
+            "time": epic.now_local().strftime("%Y-%m-%d %H:%M:%S"), "host": socket.gethostname(),
+        }
+        if not (self.cfg.get("WEBHOOK_URL") or "").strip():
+            return 400, {"ok": False, "message": "尚未配置 Webhook 接收 URL，请先在「设置」中填写"}
+        ok = epic.post_webhook(self.cfg, payload, self.log)
+        try:
+            state = self.load_state()
+            epic.record_notification(state, payload, ok, note="已发送（界面测试）" if ok else "发送失败（界面测试）")
+            state.save()
+        except Exception:  # noqa: BLE001
+            pass
+        return (200 if ok else 502), {
+            "ok": ok,
+            "sent": ok,
+            "message": "测试消息已发送，可到 Webhook Hub 后台「消息」里确认，并运行一次提醒任务" if ok
+            else "发送失败：请检查 WEBHOOK_URL 是否正确、Webhook Hub 是否可访问",
+        }
+
+
+# ---------------------------------------------------------------------------
+# HTTP 服务
+# ---------------------------------------------------------------------------
+class _TCPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+if UnixStreamServer is not None:
+    class _UnixServer(ThreadingMixIn, UnixStreamServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+        def handle_error(self, request, client_address):
+            pass
+else:  # pragma: no cover
+    _UnixServer = None
+
+
+def make_handler(ctx):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "EpicClaimerWeb/1.0"
+
+        def address_string(self):
+            try:
+                return self.client_address[0] or "unix"
+            except Exception:  # noqa: BLE001
+                return "unix"
+
+        def log_message(self, fmt, *args):  # 静默访问日志
+            pass
+
+        # ---- 响应工具 ----
+        def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None, head_only=False):
+            if isinstance(body, str):
+                data = body.encode("utf-8")
+            elif isinstance(body, (dict, list)):
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            else:
+                data = body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if not head_only:
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def _json(self, code, payload):
+            self._send(code, payload, "application/json; charset=utf-8")
+
+        def _read_body(self):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0:
+                return {}
+            if length > MAX_BODY_BYTES:
+                raise ValueError("请求体过大")
+            raw = self.rfile.read(length).decode("utf-8", "replace")
+            if not raw.strip():
+                return {}
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("请求体应为 JSON 对象")
+            return data
+
+        def _route(self, method, head_only=False):
+            parsed = urlparse(self.path)
+            path = parsed.path
+            for prefix in PREFIXES:
+                if path == prefix:
+                    path = "/"
+                    break
+                if path.startswith(prefix + "/"):
+                    path = path[len(prefix):]
+                    break
+            qs = parse_qs(parsed.query)
+            try:
+                if method == "GET":
+                    if path in STATIC_TYPES:
+                        return self._serve_static(*STATIC_TYPES[path], head_only=head_only)
+                    if path == "/api/overview":
+                        return self._json(200, ctx.api_overview())
+                    if path == "/api/history/free":
+                        return self._json(200, ctx.api_history_free(int((qs.get("limit") or ["200"])[0] or 200)))
+                    if path == "/api/history/claimed":
+                        return self._json(200, ctx.api_history_claimed())
+                    if path == "/api/notifications":
+                        return self._json(200, ctx.api_notifications())
+                    if path == "/api/logs":
+                        return self._json(200, ctx.api_logs(int((qs.get("lines") or ["80"])[0] or 80)))
+                    if path == "/api/settings":
+                        return self._json(200, ctx.api_settings_get())
+                    if path == "/api/health":
+                        return self._json(200, {"ok": True, "app": ctx.epic.APP_NAME, "version": ctx.epic.APP_VERSION})
+                    return self._json(404, {"ok": False, "error": "not found", "path": path})
+                if method == "POST":
+                    body = self._read_body()
+                    if path == "/api/actions/run-now":
+                        code, payload = ctx.api_action_run_now(body)
+                        return self._json(code, payload)
+                    if path == "/api/actions/test-webhook":
+                        code, payload = ctx.api_action_test_webhook()
+                        return self._json(code, payload)
+                    if path == "/api/settings":
+                        code, payload = ctx.api_settings_save(body)
+                        return self._json(code, payload)
+                    return self._json(404, {"ok": False, "error": "not found", "path": path})
+                return self._json(405, {"ok": False, "error": "method not allowed"})
+            except ValueError as exc:
+                return self._json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                ctx.log.error(f"Web 接口异常 {method} {path}: {exc}\n{traceback.format_exc()}")
+                return self._json(500, {"ok": False, "error": "internal error"})
+
+        def _serve_static(self, filename, ctype, head_only=False):
+            full = os.path.join(web_dir(ctx.epic), filename)
+            try:
+                with open(full, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                return self._json(500, {"ok": False, "error": "静态资源缺失，请重新安装应用"})
+            extra = {}
+            if filename.endswith(".html"):
+                extra["Content-Security-Policy"] = (
+                    "default-src 'self'; img-src 'self' https: data:; style-src 'self'; script-src 'self'; "
+                    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+                )
+            return self._send(200, data, ctype, extra=extra, head_only=head_only)
+
+        def do_GET(self):
+            self._route("GET")
+
+        def do_HEAD(self):
+            self._route("GET", head_only=True)
+
+        def do_POST(self):
+            self._route("POST")
+
+    return Handler
+
+
+def socket_paths(cfg, epic):
+    """fnOS 桌面网关会查找 app 目录与 var 目录下的 app.sock。"""
+    raw = (cfg.get("WEB_SOCKETS") or "").strip()
+    if raw:
+        return [p for p in raw.split(":") if p]
+    paths = []
+    for env_key in ("TRIM_APPDEST", "TRIM_PKGVAR"):
+        base = os.environ.get(env_key)
+        if base:
+            p = os.path.join(base, "app.sock")
+            if p not in paths:
+                paths.append(p)
+    return paths
+
+
+class WebServers:
+    def __init__(self):
+        self.tcp = None
+        self.unix = []      # [(server, path)]
+        self.urls = []
+        self._closed = False
+        self.log = None
+
+    def shutdown_all(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self.tcp is not None:
+            try:
+                self.tcp.shutdown()
+                self.tcp.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+        for srv, path in self.unix:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+
+
+def start_servers(epic, cfg, log, runner=None, host=None, port=None, bind_sockets=True):
+    ctx = WebContext(epic, cfg, log, runner)
+    handler = make_handler(ctx)
+    res = WebServers()
+    res.log = log
+    host = (host or (cfg.get("WEB_HOST") or "127.0.0.1")).strip()
+    if port is None:
+        port = cfg.int("WEB_PORT", 0) or int(os.environ.get("TRIM_SERVICE_PORT") or DEFAULT_WEB_PORT)
+    port = int(port)
+    try:
+        tcp = _TCPServer((host, port), handler)
+        th = threading.Thread(target=tcp.serve_forever, kwargs={"poll_interval": 0.3}, name="epic-claimer-web", daemon=True)
+        th.start()
+        res.tcp = tcp
+        res.urls.append(f"http://{host}:{port}/")
+        log(f"Web 管理界面已监听 http://{host}:{port}/")
+    except OSError as exc:
+        log(f"Web 管理界面无法监听 {host}:{port}: {exc}", "WARN")
+    if bind_sockets and _UnixServer is None:
+        log("当前平台不支持 unix socket，跳过 fnOS 桌面网关 socket 监听", "WARN")
+    if bind_sockets and _UnixServer is not None:
+        for sp in socket_paths(cfg, epic):
+            try:
+                os.makedirs(os.path.dirname(sp), exist_ok=True)
+                if os.path.exists(sp):
+                    os.unlink(sp)
+                srv = _UnixServer(sp, handler)
+                try:
+                    os.chmod(sp, 0o666)
+                except OSError:
+                    pass
+                th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.3}, name="epic-claimer-web-unix", daemon=True)
+                th.start()
+                res.unix.append((srv, sp))
+                log(f"Web 管理界面已监听 unix socket {sp}")
+            except Exception as exc:  # noqa: BLE001
+                log(f"Web 管理界面无法监听 unix socket {sp}: {exc}", "WARN")
+    if res.tcp is None and not res.unix:
+        raise RuntimeError("Web 管理界面没有可用的监听地址（TCP 与 unix socket 均失败）")
+    atexit.register(res.shutdown_all)
+    return res

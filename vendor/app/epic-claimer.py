@@ -36,7 +36,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -205,6 +205,9 @@ DEFAULTS = {
     "NOTIFY_SUCCESS": "0",                   # 置 1 时领取成功也发一条 Webhook 消息
     "DRY_RUN": "0",                          # 置 1 等价于 --dry-run
     "DAEMON_START_DELAY_SEC": "15",          # 守护进程启动后首次运行前等待秒数
+    "WEB_HOST": "127.0.0.1",                 # 内嵌 Web 管理界面监听地址（0.0.0.0 可局域网/Tailscale 直连）
+    "WEB_PORT": "",                          # 留空则用 TRIM_SERVICE_PORT 或 39393
+    "WEB_SOCKETS": "",                       # fnOS 桌面网关 unix socket 路径（冒号分隔），留空自动用 app 目录与 var 目录
 }
 
 
@@ -730,6 +733,7 @@ def parse_free_games(payload, now=None):
             item["start"] = iso_local(up_win[0].astimezone())
             item["end"] = iso_local(up_win[1].astimezone())
             item["start_epoch"] = up_win[0].timestamp()
+            item["end_epoch"] = up_win[1].timestamp()
             out["upcoming"].append(item)
     out["current"].sort(key=lambda g: (g.get("end_epoch", 0), g["title"]))
     out["upcoming"].sort(key=lambda g: (g.get("start_epoch", 0), g["title"]))
@@ -925,7 +929,11 @@ def _dump_debug(debug_dir, game, snap, suffix=""):
 class State:
     def __init__(self, path):
         self.path = path
-        self.data = {"version": 1, "offers": {}, "history": [], "last_run": {}, "notify": {}, "next_run_ts": 0, "next_retry_ts": 0}
+        self.data = {
+            "version": 1, "offers": {}, "history": [], "last_run": {}, "notify": {},
+            "offers_seen": {}, "notifications": [], "manual": {},
+            "next_run_ts": 0, "next_retry_ts": 0,
+        }
 
     @classmethod
     def load(cls, path):
@@ -941,6 +949,12 @@ class State:
                     st.data["notify"] = {}
                 if not isinstance(st.data.get("history"), list):
                     st.data["history"] = []
+                if not isinstance(st.data.get("offers_seen"), dict):
+                    st.data["offers_seen"] = {}
+                if not isinstance(st.data.get("notifications"), list):
+                    st.data["notifications"] = []
+                if not isinstance(st.data.get("manual"), dict):
+                    st.data["manual"] = {}
         except (OSError, ValueError):
             pass
         return st
@@ -987,6 +1001,113 @@ class State:
         prev_end = entry.get("promo_end") or ""
         cur_end = game.get("end", "")
         return (not prev_end) or (not cur_end) or prev_end == cur_end
+
+
+def remember_offers(state, games, now=None, keep=400):
+    """把本轮看到的「当前 / 即将免费」场次累计进 offers_seen，作为界面里的「历史免费游戏」数据源。"""
+    now = now or now_local()
+    catalog = state.data.setdefault("offers_seen", {})
+    for g in list(games.get("current") or []) + list(games.get("upcoming") or []):
+        key = f"{g.get('offer_id', '')}|{g.get('start', '')}"
+        if not g.get("offer_id"):
+            continue
+        item = dict(catalog.get(key) or {})
+        item.update({
+            "offer_id": g.get("offer_id"),
+            "namespace": g.get("namespace"),
+            "title": g.get("title"),
+            "slug": g.get("slug") or item.get("slug") or "",
+            "image": g.get("image") or item.get("image") or "",
+            "description": g.get("description") or item.get("description") or "",
+            "start": g.get("start") or item.get("start") or "",
+            "end": g.get("end") or item.get("end") or "",
+            "start_epoch": g.get("start_epoch", item.get("start_epoch")),
+            "end_epoch": g.get("end_epoch", item.get("end_epoch")),
+            "first_seen": item.get("first_seen") or iso_local(now),
+            "last_seen": iso_local(now),
+        })
+        catalog[key] = item
+    if len(catalog) > keep:
+        for key in sorted(catalog, key=lambda k: catalog[k].get("last_seen") or "")[:-keep]:
+            catalog.pop(key, None)
+
+
+def record_notification(state, payload, ok, note="", now=None, keep=60):
+    """把一次通知尝试记入 state.notifications，供界面「通知」页展示。"""
+    now = now or now_local()
+    item = {
+        "time": iso_local(now),
+        "event": payload.get("event") or "unknown",
+        "level": payload.get("level") or "info",
+        "message": truncate(payload.get("message") or "", 400),
+        "ok": bool(ok),
+        "note": note,
+    }
+    items = state.data.setdefault("notifications", [])
+    items.append(item)
+    del items[:-keep]
+
+
+def update_env_file(path, updates):
+    """按 key=value 更新 epic-claimer.env：保留注释与其他行；value 为 None 表示删除该键。"""
+    lines = []
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    remaining = dict(updates)
+    out = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                val = remaining.pop(key)
+                if val is not None:
+                    out.append(f"{key}={val}")
+                continue
+        out.append(line)
+    for key, val in remaining.items():
+        if val is not None:
+            out.append(f"{key}={val}")
+    tmp = path + ".tmp"
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(out).rstrip("\n") + "\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+class Runner:
+    """守护进程与 Web 线程之间的轻量协调器（同一进程内共享）。"""
+
+    def __init__(self, cfg, log):
+        import threading
+        self.cfg = cfg
+        self.log = log
+        self.wake = threading.Event()
+        self.lock = threading.Lock()
+        self.pending = None
+        self.running = False
+        self.started_at = time.time()
+
+    def trigger_run(self, dry_run=False):
+        with self.lock:
+            if self.running or self.pending:
+                return False
+            self.pending = {"type": "run_now", "dry_run": bool(dry_run), "requested_at": time.time()}
+        self.wake.set()
+        return True
+
+    def status(self):
+        with self.lock:
+            if self.running:
+                return "running"
+            if self.pending:
+                return "queued"
+            return "idle"
 
 
 # ---------------------------------------------------------------------------
@@ -1068,8 +1189,10 @@ def notify_failures(cfg, state, failures, run_info, log, force=False):
     if not failures:
         return
     url = (cfg.get("WEBHOOK_URL") or "").strip()
+    payload = build_failure_payload(failures, run_info)
     if not url:
         log("未配置 WEBHOOK_URL：失败通知只写本地日志（可在 epic-claimer.env 配置后生效）", "WARN")
+        record_notification(state, payload, False, note="未配置 WEBHOOK_URL，未发送")
         return
     sig = webhook_signature(failures)
     cooldown = max(0, cfg.int("NOTIFY_COOLDOWN_HOURS", 12)) * 3600
@@ -1077,8 +1200,10 @@ def notify_failures(cfg, state, failures, run_info, log, force=False):
     last = float(state.data["notify"].get(sig) or 0)
     if not force and cooldown and now_ts - last < cooldown:
         log(f"相同失败 {int((now_ts - last) // 60)} 分钟前已通知过，冷却期内不再重复推送")
+        record_notification(state, payload, False, note="相同失败仍在通知冷却期内，未重复推送")
         return
-    ok = post_webhook(cfg, build_failure_payload(failures, run_info), log)
+    ok = post_webhook(cfg, payload, log)
+    record_notification(state, payload, ok, note="已发送" if ok else "发送失败（网络或 Webhook 返回错误）")
     if ok:
         state.data["notify"][sig] = now_ts
         # 只保留最近 100 条通知去重记录
@@ -1107,6 +1232,7 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
         return 1
 
     games = parse_free_games(payload, now)
+    remember_offers(state, games, now)
     current, upcoming = games["current"], games["upcoming"]
     log(f"当前免费 {len(current)} 个" + (": " + "、".join(g["title"] for g in current) if current else "（暂无）"))
     if upcoming:
@@ -1226,7 +1352,12 @@ def _finish_run(cfg, state, log, started, results, failures, status):
     state.data["next_retry_ts"] = (now_ts + max(5, cfg.int("RETRY_COOLDOWN_MIN", 180)) * 60) if (pending_retry or failures) else 0
     notify_failures(cfg, state, failures, {"log_hint": os.path.join(cfg.data_dir, "logs")}, log)
     if cfg.bool("NOTIFY_SUCCESS") and any(r["status"] == "claimed" for r in results):
-        post_webhook(cfg, build_success_payload(results), log)
+        payload = build_success_payload(results)
+        if not (cfg.get("WEBHOOK_URL") or "").strip():
+            record_notification(state, payload, False, note="未配置 WEBHOOK_URL，未发送")
+        else:
+            ok = post_webhook(cfg, payload, log)
+            record_notification(state, payload, ok, note="已发送" if ok else "发送失败（网络或 Webhook 返回错误）")
     claimed = [r["title"] for r in results if r["status"] == "claimed"]
     owned = [r["title"] for r in results if r["status"] == "already_owned"]
     log(
@@ -1253,7 +1384,8 @@ def compute_next_scheduled(now, run_times):
     return min(candidates).timestamp() if candidates else 0
 
 
-def daemon_loop(cfg, log):
+def daemon_loop(cfg, log, runner=None):
+    runner = runner or Runner(cfg, log)
     log(f"守护进程启动（{APP_NAME} {APP_VERSION}），CDP={cdp_base()}，数据目录={cfg.data_dir}")
     state_path = os.path.join(cfg.data_dir, "state.json")
     state = State.load(state_path)
@@ -1266,32 +1398,70 @@ def daemon_loop(cfg, log):
         state.data["next_run_ts"] = time.time() + delay
         state.save()
 
+    # 启动内嵌 Web 管理界面（失败不影响领取守护）
+    try:
+        import epic_claimer_web
+        epic_claimer_web.start_servers(sys.modules[__name__], cfg, log, runner)
+    except Exception as exc:  # noqa: BLE001
+        log(f"启动 Web 管理界面失败（继续运行领取守护）: {exc}", "WARN")
+
     while True:
         try:
+            runner.wake.wait(timeout=5)
+            runner.wake.clear()
             state = State.load(state_path)
             now_ts = time.time()
-            now = now_local()
-            next_run = float(state.data.get("next_run_ts") or 0)
-            if next_run and next_run <= now_ts:
-                run_once(cfg, state, log, dry_run=cfg.bool("DRY_RUN"))
-                state = State.load(state_path)
+            run_times = cfg.run_times()
+            # 计划时间被界面修改过：按新时间重算下一次计划运行
+            rt_sig = ",".join(f"{h:02d}:{m:02d}" for h, m in run_times)
+            if state.data.get("run_times_sig") != rt_sig:
+                state.data["run_times_sig"] = rt_sig
                 state.data["next_run_ts"] = compute_next_scheduled(now_local(), run_times)
                 state.save()
-            else:
-                next_retry = float(state.data.get("next_retry_ts") or 0)
-                if next_retry and next_retry <= now_ts:
-                    log("到达失败重试时间，重新尝试领取")
-                    run_once(cfg, state, log, dry_run=cfg.bool("DRY_RUN"))
-                    state = State.load(state_path)
-                    if not state.data.get("next_run_ts"):
+            trigger = None
+            with runner.lock:
+                if runner.pending:
+                    trigger = runner.pending
+                    runner.pending = None
+            if trigger is None:
+                next_run = float(state.data.get("next_run_ts") or 0)
+                if next_run and next_run <= now_ts:
+                    trigger = {"type": "scheduled", "dry_run": False, "requested_at": now_ts}
+                else:
+                    next_retry = float(state.data.get("next_retry_ts") or 0)
+                    if next_retry and next_retry <= now_ts:
+                        log("到达失败重试时间，重新尝试领取")
+                        trigger = {"type": "retry", "dry_run": False, "requested_at": now_ts}
+            if trigger:
+                reason_cn = {"run_now": "手动触发", "scheduled": "定时任务", "retry": "失败重试"}.get(trigger.get("type"), str(trigger.get("type")))
+                log(f"触发领取（{reason_cn}）")
+                runner.running = True
+                try:
+                    rc = run_once(cfg, state, log, dry_run=trigger.get("dry_run") or cfg.bool("DRY_RUN"))
+                finally:
+                    runner.running = False
+                state = State.load(state_path)
+                if isinstance(state.data.get("last_run"), dict):
+                    state.data["last_run"]["trigger"] = trigger.get("type")
+                    state.data["last_run"]["trigger_text"] = reason_cn
+                if trigger.get("type") == "scheduled":
+                    state.data["next_run_ts"] = compute_next_scheduled(now_local(), run_times)
+                else:
+                    nxt = float(state.data.get("next_run_ts") or 0)
+                    if not nxt or nxt < time.time():
                         state.data["next_run_ts"] = compute_next_scheduled(now_local(), run_times)
-                    state.save()
+                if trigger.get("type") == "run_now":
+                    state.data["manual"] = {
+                        "time": iso_local(), "ok": rc == 0,
+                        "status": "成功" if rc == 0 else "有失败项", "dry_run": bool(trigger.get("dry_run")),
+                    }
+                state.save()
         except KeyboardInterrupt:
             log("收到中断信号，守护进程退出")
             return 0
         except Exception as exc:  # noqa: BLE001
             log(f"守护进程循环异常（忽略并继续）: {exc}\n{traceback.format_exc()}", "ERROR")
-        time.sleep(20)
+            time.sleep(3)
 
 
 # ---------------------------------------------------------------------------
@@ -1338,6 +1508,9 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true", help="只走到下单按钮，不真正点击下单")
     ap.add_argument("--status", action="store_true", help="显示配置与本地状态摘要")
     ap.add_argument("--test-webhook", action="store_true", help="向 WEBHOOK_URL 发一条测试消息")
+    ap.add_argument("--web", action="store_true", help="只启动 Web 管理界面（不运行领取守护，用于本地预览/调试）")
+    ap.add_argument("--web-host", default="", help="--web 模式监听地址（默认 127.0.0.1）")
+    ap.add_argument("--web-port", default="", help="--web 模式监听端口（默认 39393）")
     ap.add_argument("--version", action="store_true")
     args = ap.parse_args(argv)
 
@@ -1362,11 +1535,34 @@ def main(argv=None):
             "message": "Epic 免费游戏领取器 Webhook 测试消息（不是真正的领取失败）",
             "time": now_local().strftime("%Y-%m-%d %H:%M:%S"), "host": socket.gethostname(),
         }
-        return 0 if post_webhook(cfg, payload, log) else 1
+        ok = post_webhook(cfg, payload, log)
+        state = State.load(state_path)
+        record_notification(state, payload, ok, note="已发送（--test-webhook）" if ok else "发送失败（--test-webhook）")
+        state.save()
+        return 0 if ok else 1
 
     if args.daemon:
         cfg["RUN_TIMES"] = cfg.get("RUN_TIMES", DEFAULTS["RUN_TIMES"])
-        return daemon_loop(cfg, log)
+        return daemon_loop(cfg, log, Runner(cfg, log))
+
+    if args.web:
+        import epic_claimer_web
+        srv = epic_claimer_web.start_servers(
+            sys.modules[__name__], cfg, log, None,
+            host=args.web_host or "127.0.0.1", port=int(args.web_port or 39393), bind_sockets=False,
+        )
+        log(f"Web 管理界面已启动: http://{args.web_host or '127.0.0.1'}:{int(args.web_port or 39393)}/ （仅界面，不运行领取守护）")
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            log("收到中断信号，Web 管理界面退出")
+        finally:
+            try:
+                srv.shutdown_all()
+            except Exception:  # noqa: BLE001
+                pass
+        return 0
 
     if args.check or args.once:
         state = State.load(state_path)
