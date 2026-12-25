@@ -1,0 +1,10 @@
+#!/bin/bash
+# 卸载后：按向导选择决定是否删除配置/状态/日志（默认保留）。
+set -u
+DATA_DIR="${TRIM_PKGVAR:-/var/apps/epic-claimer/var}"
+if [ "${wizard_delete_data:-keep}" = "delete" ]; then
+  case "${DATA_DIR}" in
+    /var/apps/epic-claimer/*|*/apps/epic-claimer/*|*/@appdata/epic-claimer|*/@appdata/epic-claimer/*) rm -rf "${DATA_DIR}" ;;
+  esac
+fi
+exit 0

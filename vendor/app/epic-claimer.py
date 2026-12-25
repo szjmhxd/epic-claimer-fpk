@@ -1,0 +1,1392 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Epic 免费游戏自动领取（飞牛 fnOS 原生 fpk，不依赖 Docker / 不内置浏览器）
+
+思路（参考项目见 README 的「代码参考声明」）：
+  1. 通过 Epic 公开的 freeGamesPromotions 接口拿到当前 / 即将免费的列表（纯 HTTP，无需登录）；
+  2. 通过 CDP（Chrome DevTools Protocol）复用飞牛应用中心「Chrome 浏览器」（fygo-browser）
+     里已经登录好的 Epic 会话，打开官方结算页（www.epicgames.com/store/purchase?offers=...）
+     点击「下订单 / Place Order」完成 0 元下单；不读取、不落盘任何 Cookie / 密码；
+  3. 领取失败（浏览器不可达、未登录、页面结构变化、验证码、超时……）时把结构化消息
+     POST 到 Webhook Hub 的接收 URL，由 Webhook Hub 的定时任务转发到邮箱 / PushPlus 等渠道。
+
+纯 Python 标准库实现（自带极简 WebSocket 客户端），无第三方依赖。
+
+常用命令：
+  python3 epic-claimer.py --check            # 只检查：免费列表 + CDP 连通性 + Epic 登录态
+  python3 epic-claimer.py --once             # 领取当前免费游戏（单次）
+  python3 epic-claimer.py --once --dry-run   # 只走到「准备点击下单」，不真正下单
+  python3 epic-claimer.py --status           # 查看本地状态文件摘要
+  python3 epic-claimer.py --test-webhook     # 发一条 Webhook Hub 测试消息
+  python3 epic-claimer.py --daemon           # 守护进程：按计划时间 / 失败重试冷却自动运行
+"""
+
+import argparse
+import base64
+import json
+import os
+import socket
+import struct
+import sys
+import time
+import traceback
+from datetime import datetime, timedelta
+from urllib.parse import quote, urlparse
+from urllib.request import Request, urlopen, ProxyHandler, build_opener
+
+APP_NAME = "epic-claimer"
+APP_VERSION = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
+# ---------------------------------------------------------------------------
+FREE_GAMES_API = "https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions"
+EPIC_ACCOUNT_URL = "https://www.epicgames.com/account/personal"
+PURCHASE_URL_TEMPLATE = (
+    "https://www.epicgames.com/store/purchase?highlightColor=0078f2"
+    "&offers=1-{namespace}-{offer_id}&orderId&purchaseToken&showNavigation=true"
+)
+
+# 结算页主按钮候选文案（按优先级；越长越具体的放前面）
+ORDER_BUTTON_LABELS = [
+    "下订单", "确认下订单", "提交订单", "确认订单", "确认购买", "立即下单",
+    "立即购买", "购买", "领取", "获取",
+    "place order", "confirm order", "buy now", "purchase", "checkout", "get",
+]
+
+ALREADY_OWNED_MARKERS = [
+    "已在您的库中", "已在您的收藏中", "已在库中", "已入库", "已拥有", "您已拥有",
+    "already in your library", "in your library", "in library", "already owned",
+    "you already own", "already purchased",
+]
+UNAVAILABLE_MARKERS = [
+    "unavailable in your region", "not available in your region",
+    "在您的地区不可用", "您所在的地区不可用", "该产品在您所在地区不可用", "不在您所在地区销售",
+]
+LOGIN_MARKERS = ["/id/login", "id/login?redirect"]
+SECURITY_CHECK_MARKERS = [
+    "安全检查以继续", "安全验证", "verify you are human", "performing security verification",
+    "just a moment", "checking your browser", "challenges.cloudflare.com",
+]
+CAPTCHA_MARKERS = [
+    "h_captcha", "hcaptcha", "验证码", "人机验证", "captcha", "请完成验证", "verify to continue",
+]
+SUCCESS_MARKERS = [
+    "感谢您的购买", "感谢您的订单", "订单已确认", "订单已提交", "订单已完成", "购买成功", "购买完成",
+    "领取成功", "已添加至您的库", "已添加到您的库", "已添加至库",
+    "thank you for your order", "thank you for your purchase", "order confirmed",
+    "purchase complete", "order complete", "success",
+]
+ERROR_PHRASES = [
+    "出现问题", "出错了", "发生错误", "无法完成", "无法处理", "请重试",
+    "something went wrong", "failed to", "unable to", "error",
+]
+SUCCESS_URL_MARKERS = ["/purchase/success", "/purchase/confirm", "order-success", "/purchase/thank"]
+
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+_LOCAL_OPENER = build_opener(ProxyHandler({}))  # 本机 CDP 不走代理
+_HTTP_OPENER = build_opener()                   # 外网默认走系统代理设置
+
+
+def now_local():
+    return datetime.now().astimezone()
+
+
+def iso_local(dt=None):
+    dt = dt or now_local()
+    return dt.isoformat(timespec="seconds")
+
+
+def parse_iso(value):
+    """解析 Epic 返回的 UTC 时间（形如 2026-12-24T16:00:00.000Z）。"""
+    if not value:
+        return None
+    s = str(value).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=now_local().tzinfo)
+    return dt
+
+
+def mask_secret(url):
+    """把 Webhook URL 的末段 token 脱敏，避免日志泄露。"""
+    if not url:
+        return "(未配置)"
+    try:
+        u = urlparse(url)
+        parts = [p for p in u.path.split("/") if p]
+        if len(parts) >= 3:
+            parts[-1] = parts[-1][:4] + "***" if len(parts[-1]) > 4 else "***"
+        return f"{u.scheme}://{u.netloc}/" + "/".join(parts)
+    except Exception:
+        return "(已配置)"
+
+
+def truncate(text, limit=800):
+    text = (text or "").replace("\r", " ").strip()
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…"
+
+
+# ---------------------------------------------------------------------------
+# 日志
+# ---------------------------------------------------------------------------
+class Logger:
+    def __init__(self, log_path=None, echo=True, max_bytes=2 * 1024 * 1024):
+        self.log_path = log_path
+        self.echo = echo
+        self.max_bytes = max_bytes
+
+    def _rotate(self):
+        if not self.log_path:
+            return
+        try:
+            if os.path.exists(self.log_path) and os.path.getsize(self.log_path) > self.max_bytes:
+                backup = self.log_path + ".1"
+                if os.path.exists(backup):
+                    os.remove(backup)
+                os.replace(self.log_path, backup)
+        except OSError:
+            pass
+
+    def __call__(self, msg, level="INFO"):
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}"
+        if self.echo:
+            try:
+                print(line, flush=True)
+            except Exception:
+                pass
+        if self.log_path:
+            try:
+                os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+                self._rotate()
+                with open(self.log_path, "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
+
+    def debug(self, msg):
+        self(msg, "DEBUG")
+
+    def warn(self, msg):
+        self(msg, "WARN")
+
+    def error(self, msg):
+        self(msg, "ERROR")
+
+
+# ---------------------------------------------------------------------------
+# 配置：环境变量 > 数据目录 epic-claimer.env > 默认值
+# ---------------------------------------------------------------------------
+DEFAULTS = {
+    "CDP_BASE": "http://127.0.0.1:16002",   # 飞牛「Chrome 浏览器」CDP 网关（仅回环）
+    "CDP_HOST_HEADER": "",                   # 留空则按 CDP_BASE 端口自动取 127.0.0.1:<port>
+    "COUNTRY": "CN",
+    "LOCALE": "zh-CN",
+    "RUN_TIMES": "09:20,21:20",              # 每天定时领取的时刻（本地时间，逗号分隔）
+    "RETRY_COOLDOWN_MIN": "180",             # 有游戏未领到（失败/未登录）时的重试间隔（分钟）
+    "CLAIM_TIMEOUT": "75",                   # 点击下单后等待订单结果的秒数
+    "PAGE_TIMEOUT": "45",                    # 打开页面 / 等待按钮出现的秒数
+    "MAX_CLAIMS_PER_RUN": "0",               # 单次最多尝试领取几个（0 = 不限）
+    "WEBHOOK_URL": "",                       # Webhook Hub 会话静态接收 URL（含 Token），留空则不发通知
+    "WEBHOOK_TIMEOUT": "10",
+    "NOTIFY_COOLDOWN_HOURS": "12",           # 同一失败原因的通知冷却时间（小时）
+    "NOTIFY_SUCCESS": "0",                   # 置 1 时领取成功也发一条 Webhook 消息
+    "DRY_RUN": "0",                          # 置 1 等价于 --dry-run
+    "DAEMON_START_DELAY_SEC": "15",          # 守护进程启动后首次运行前等待秒数
+}
+
+
+def parse_env_file(path):
+    values = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                key = key.strip()
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                    val = val[1:-1]
+                if key:
+                    values[key] = val
+    except OSError:
+        pass
+    return values
+
+
+class Config(dict):
+    @classmethod
+    def load(cls, data_dir):
+        cfg = cls()
+        cfg.data_dir = data_dir
+        env_file = os.path.join(data_dir, "epic-claimer.env")
+        cfg.env_file = env_file
+        for key, val in DEFAULTS.items():
+            cfg[key] = val
+        for key, val in parse_env_file(env_file).items():
+            cfg[key] = val
+        for key in DEFAULTS:
+            if os.environ.get(key) not in (None, ""):
+                cfg[key] = os.environ[key]
+        return cfg
+
+    def int(self, key, fallback=0):
+        try:
+            return int(str(self.get(key, fallback)).strip())
+        except (TypeError, ValueError):
+            return fallback
+
+    def bool(self, key):
+        return str(self.get(key, "")).strip().lower() in ("1", "true", "yes", "on")
+
+    def run_times(self):
+        out = []
+        for part in str(self.get("RUN_TIMES", "")).replace("，", ",").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                hh, mm = part.split(":", 1)
+                hh, mm = int(hh), int(mm)
+                if 0 <= hh <= 23 and 0 <= mm <= 59:
+                    out.append((hh, mm))
+            except ValueError:
+                continue
+        return sorted(set(out))
+
+
+# ---------------------------------------------------------------------------
+# 极简 WebSocket 客户端 + CDP（与 jlc-sign/sync_from_chromium.py 同源做法，
+# 兼容飞牛 fygo-browser 网关只认 loopback Host 头、ws 地址需要改写的情况）
+# ---------------------------------------------------------------------------
+_CDP = {"base": "http://127.0.0.1:16002", "host": "127.0.0.1:16002"}
+
+
+def configure_cdp(cfg):
+    base = (cfg.get("CDP_BASE") or DEFAULTS["CDP_BASE"]).strip().rstrip("/")
+    u = urlparse(base)
+    port = u.port or (443 if u.scheme == "https" else 80)
+    host_header = (cfg.get("CDP_HOST_HEADER") or f"127.0.0.1:{port}").strip()
+    _CDP["base"] = base
+    _CDP["host"] = host_header
+
+
+def cdp_base():
+    return _CDP["base"]
+
+
+def cdp_host_header():
+    return _CDP["host"]
+
+
+def rewrite_ws_url(ws_url, base=None):
+    ws_url = ws_url or ""
+    base = base or cdp_base()
+    bu = urlparse(base)
+    p = urlparse(ws_url)
+    scheme = "wss" if bu.scheme == "https" else "ws"
+    return f"{scheme}://{bu.netloc}{p.path}" + (("?" + p.query) if p.query else "")
+
+
+class WS:
+    def __init__(self, url, timeout=20, host_header=None):
+        u = urlparse(url)
+        self.host = u.hostname
+        self.port = u.port or (443 if u.scheme == "wss" else 80)
+        self.path = u.path + (("?" + u.query) if u.query else "")
+        self.sock = socket.create_connection((self.host, self.port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        self.buf = b""
+        key = base64.b64encode(os.urandom(16)).decode()
+        host_line = host_header or f"{self.host}:{self.port}"
+        req = (
+            f"GET {self.path} HTTP/1.1\r\n"
+            f"Host: {host_line}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode())
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake 失败")
+            self.buf += chunk
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise ConnectionError("WebSocket 握手被拒: %r" % head[:200])
+
+    def _send_frame(self, opcode, payload=b""):
+        mask = os.urandom(4)
+        header = bytes([0x80 | opcode])
+        n = len(payload)
+        if n < 126:
+            header += bytes([0x80 | n])
+        elif n < 65536:
+            header += bytes([0x80 | 126]) + struct.pack("!H", n)
+        else:
+            header += bytes([0x80 | 127]) + struct.pack("!Q", n)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(header + mask + masked)
+
+    def send(self, text):
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def _recv_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("WebSocket 连接被关闭")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def recv(self):
+        data = b""
+        while True:
+            b1, b2 = self._recv_exact(2)
+            fin = b1 & 0x80
+            opcode = b1 & 0x0F
+            masked = b2 & 0x80
+            ln = b2 & 0x7F
+            if ln == 126:
+                ln = struct.unpack("!H", self._recv_exact(2))[0]
+            elif ln == 127:
+                ln = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if masked else None
+            payload = self._recv_exact(ln) if ln else b""
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x9:      # ping -> pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0x8:      # close
+                raise ConnectionError("WebSocket 被对端关闭")
+            if opcode == 0xA:      # pong
+                continue
+            data += payload
+            if fin:
+                return data.decode("utf-8", "replace")
+
+    def close(self):
+        try:
+            self._send_frame(0x8, b"")
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+class CDP:
+    def __init__(self, ws_url, timeout=30):
+        self.ws = WS(rewrite_ws_url(ws_url), host_header=cdp_host_header(), timeout=timeout)
+        self.id = 0
+
+    def call(self, method, params=None, timeout=30):
+        self.id += 1
+        mid = self.id
+        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            msg = json.loads(self.ws.recv())
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} 错误: {msg['error']}")
+                return msg.get("result") or {}
+            # 其他消息（事件 / 其他 id）忽略
+        raise TimeoutError(f"CDP {method} 超时")
+
+    def close(self):
+        self.ws.close()
+
+
+def cdp_http_json(path, method="GET", timeout=10):
+    base = cdp_base()
+    req = Request(base + path, headers={"Host": cdp_host_header()}, method=method)
+    with _LOCAL_OPENER.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    return json.loads(raw)
+
+
+def cdp_http_text(path, method="GET", timeout=10):
+    """部分 CDP HTTP 端点返回纯文本（如 /json/close 返回 “Target is closing”）。"""
+    base = cdp_base()
+    req = Request(base + path, headers={"Host": cdp_host_header()}, method=method)
+    with _LOCAL_OPENER.open(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def cdp_version(timeout=6):
+    return cdp_http_json("/json/version", timeout=timeout)
+
+
+def cdp_list_targets(timeout=10):
+    return cdp_http_json("/json/list", timeout=timeout)
+
+
+def is_cdp_error_page(targets):
+    """fygo-browser 网关在浏览器未运行时可能返回某种错误 JSON/占位目标。"""
+    return not isinstance(targets, list)
+
+
+def cdp_new_tab(url="about:blank"):
+    """新建标签页；Chrome 的 /json/new 要求 PUT。"""
+    return cdp_http_json("/json/new?" + quote(url, safe=""), method="PUT", timeout=15)
+
+
+def cdp_close_tab(tab_id, log=None):
+    """只关闭本程序新建的临时标签；若它是最后一个 page 标签则保留（否则 Chromium 会退出）。"""
+    if not tab_id:
+        return
+    try:
+        targets = cdp_list_targets()
+        others = [t for t in targets if t.get("type") == "page" and t.get("id") != tab_id]
+        if not others:
+            if log:
+                log("临时标签是浏览器里最后一个标签，保留不关（避免 Chrome 退出）")
+            return
+        cdp_http_text(f"/json/close/{tab_id}", timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        if log:
+            log(f"关闭临时标签失败（忽略）: {exc}", "WARN")
+
+
+# ---------------------------------------------------------------------------
+# 页面操作封装
+# ---------------------------------------------------------------------------
+JS_SNAPSHOT = (
+    "(function(){var b=document.body;return JSON.stringify({"
+    "href:location.href,title:document.title||'',readyState:document.readyState,"
+    "text:b?(b.innerText||'').slice(0,8000):''});})()"
+)
+
+JS_FIND_CLICKABLE = r"""
+(function(labels){
+  function visible(el){
+    var r=el.getBoundingClientRect();
+    if(r.width<=2||r.height<=2) return false;
+    var s=getComputedStyle(el);
+    return s.visibility!=='hidden' && s.display!=='none' && parseFloat(s.opacity||'1')>0.05;
+  }
+  var els=[].slice.call(document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]'));
+  var items=[];
+  for(var i=0;i<els.length;i++){
+    var el=els[i];
+    if(el.disabled) continue;
+    if(el.getAttribute('aria-disabled')==='true') continue;
+    if(!visible(el)) continue;
+    var t=(el.innerText||el.value||el.getAttribute('aria-label')||'').replace(/\s+/g,' ').trim();
+    if(!t) continue;
+    items.push({el:el,t:t,tl:t.toLowerCase()});
+  }
+  for(var li=0;li<labels.length;li++){
+    var l=String(labels[li]).toLowerCase();
+    for(var j=0;j<items.length;j++){
+      var it=items[j];
+      var hit=(it.tl===l)||(it.tl.indexOf(l)===0)||(l.length>=6&&it.tl.indexOf(l)>=0);
+      if(!hit) continue;
+      it.el.scrollIntoView({block:'center',inline:'center'});
+      var r=it.el.getBoundingClientRect();
+      if(r.width<=2||r.height<=2) continue;
+      return JSON.stringify({ok:true,text:it.t,x:r.left+r.width/2,y:r.top+r.height/2});
+    }
+  }
+  return JSON.stringify({ok:false});
+})(__LABELS__)
+"""
+
+JS_FIND_CHECKBOX = r"""
+(function(){
+  var list=[].slice.call(document.querySelectorAll('input[type="checkbox"], #agree'));
+  for(var i=0;i<list.length;i++){
+    var el=list[i];
+    if(el.checked) continue;
+    var r=el.getBoundingClientRect();
+    if(r.width<=2||r.height<=2) continue;
+    var s=getComputedStyle(el);
+    if(s.visibility==='hidden'||s.display==='none') continue;
+    return JSON.stringify({ok:true,x:r.left+r.width/2,y:r.top+r.height/2});
+  }
+  return JSON.stringify({ok:false});
+})()
+"""
+
+JS_ERROR_TEXT = r"""
+(function(){
+  var sels=['[class*="payment__error"]','[class*="payment-error"]','[class*="error-message"]','[role="alert"]','[class*="alert--error"]','[data-testid*="error"]'];
+  var out=[];
+  for(var i=0;i<sels.length;i++){
+    var nodes=document.querySelectorAll(sels[i]);
+    for(var j=0;j<nodes.length;j++){
+      var t=(nodes[j].innerText||'').replace(/\s+/g,' ').trim();
+      if(t && t.length<=300 && out.indexOf(t)<0) out.push(t);
+    }
+  }
+  return out.slice(0,4).join(' | ');
+})()
+"""
+
+
+class Page:
+    def __init__(self, tab, log):
+        self.tab = tab or {}
+        self.tab_id = self.tab.get("id")
+        self.log = log
+        self.cdp = CDP(self.tab.get("webSocketDebuggerUrl"))
+
+    def close(self):
+        try:
+            self.cdp.close()
+        except Exception:
+            pass
+
+    def eval_js(self, expr, timeout=20, await_promise=False):
+        r = self.cdp.call(
+            "Runtime.evaluate",
+            {"expression": expr, "returnByValue": True, "awaitPromise": await_promise},
+            timeout=timeout,
+        )
+        if r.get("exceptionDetails"):
+            raise RuntimeError(f"页面脚本异常: {truncate(json.dumps(r['exceptionDetails'], ensure_ascii=False), 300)}")
+        return (r.get("result") or {}).get("value")
+
+    def snapshot(self):
+        raw = self.eval_js(JS_SNAPSHOT)
+        try:
+            return json.loads(raw or "{}")
+        except ValueError:
+            return {"href": "", "title": "", "readyState": "", "text": ""}
+
+    def goto(self, url, timeout=30):
+        self.cdp.call("Page.enable", timeout=10)
+        try:
+            self.cdp.call("Page.navigate", {"url": url}, timeout=15)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"Page.navigate 异常（继续轮询）: {exc}", "WARN")
+        deadline = time.time() + timeout
+        started = time.time()
+        snap = {}
+        while time.time() < deadline:
+            time.sleep(0.8)
+            try:
+                snap = self.snapshot()
+            except Exception as exc:  # noqa: BLE001
+                snap = {"href": "", "title": "", "readyState": "", "text": "", "error": str(exc)}
+                continue
+            if (
+                snap.get("readyState") == "complete"
+                and snap.get("href")
+                and snap.get("href") != "about:blank"
+                and time.time() - started >= 1.5
+            ):
+                return snap
+        return snap
+
+    def click_at(self, x, y):
+        for ev in ("mouseMoved", "mousePressed", "mouseReleased"):
+            params = {"type": ev, "x": float(x), "y": float(y), "button": "left", "clickCount": 1}
+            self.cdp.call("Input.dispatchMouseEvent", params, timeout=15)
+            time.sleep(0.06)
+
+    def find_clickable(self, labels):
+        expr = JS_FIND_CLICKABLE.replace("__LABELS__", json.dumps(labels, ensure_ascii=False))
+        raw = self.eval_js(expr)
+        try:
+            return json.loads(raw or "{}")
+        except ValueError:
+            return {"ok": False}
+
+    def find_unchecked_checkbox(self):
+        try:
+            return json.loads(self.eval_js(JS_FIND_CHECKBOX) or "{}")
+        except Exception:  # noqa: BLE001
+            return {"ok": False}
+
+    def error_text(self):
+        try:
+            return (self.eval_js(JS_ERROR_TEXT) or "").strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
+
+# ---------------------------------------------------------------------------
+# Epic 免费游戏列表
+# ---------------------------------------------------------------------------
+def http_get_json(url, timeout=25, ua="Mozilla/5.0 (compatible; epic-claimer/%s)" % APP_VERSION):
+    req = Request(url, headers={"User-Agent": ua, "Accept": "application/json"})
+    with _HTTP_OPENER.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    return json.loads(raw)
+
+
+def fetch_free_games(cfg, timeout=25):
+    sep = "&" if "?" in FREE_GAMES_API else "?"
+    url = (
+        FREE_GAMES_API
+        + sep
+        + "locale=" + quote(str(cfg.get("LOCALE", "zh-CN")))
+        + "&country=" + quote(str(cfg.get("COUNTRY", "CN")))
+        + "&allowCountries=" + quote(str(cfg.get("COUNTRY", "CN")))
+    )
+    return http_get_json(url, timeout=timeout)
+
+
+def _extract_window(groups):
+    """从 promotionalOffers（二维分组）里提取所有 discountPercentage==0 的时间窗口。"""
+    windows = []
+    for group in groups or []:
+        for p in (group or {}).get("promotionalOffers") or []:
+            ds = p.get("discountSetting") or {}
+            if ds.get("discountPercentage") != 0:
+                continue
+            s, e = parse_iso(p.get("startDate")), parse_iso(p.get("endDate"))
+            if s and e:
+                windows.append((s, e))
+    return windows
+
+
+def _pick_image(el):
+    for img in el.get("keyImages") or []:
+        if img.get("url"):
+            return img["url"]
+    return ""
+
+
+def parse_free_games(payload, now=None):
+    """解析 freeGamesPromotions 响应，返回 {"current": [...], "upcoming": [...]}。"""
+    now = now or now_local()
+    out = {"current": [], "upcoming": []}
+    try:
+        elements = payload["data"]["Catalog"]["searchStore"]["elements"]
+    except (KeyError, TypeError):
+        return out
+    seen = set()
+    for el in elements or []:
+        if not isinstance(el, dict):
+            continue
+        offer_id = (el.get("id") or "").strip()
+        namespace = (el.get("namespace") or "").strip()
+        title = (el.get("title") or "").strip()
+        if not offer_id or not namespace or offer_id in seen:
+            continue
+        price = ((el.get("price") or {}).get("totalPrice") or {})
+        if price.get("discountPrice") not in (0, "0"):
+            continue
+        promos = el.get("promotions") or {}
+        cur_win, up_win = None, None
+        for s, e in _extract_window(promos.get("promotionalOffers")):
+            if s <= now < e:
+                cur_win = (s, e)
+                break
+        for s, e in _extract_window(promos.get("upcomingPromotionalOffers")):
+            if s > now:
+                up_win = (s, e)
+                break
+        # 某些条目把「即将开始」放在 promotionalOffers 且 startDate > now
+        if cur_win is None and up_win is None:
+            for s, e in _extract_window(promos.get("promotionalOffers")):
+                if s > now:
+                    up_win = (s, e)
+                    break
+        if cur_win is None and up_win is None:
+            continue
+        slug = el.get("productSlug") or el.get("urlSlug") or ""
+        if isinstance(slug, list):
+            slug = ""
+        base = {
+            "offer_id": offer_id,
+            "namespace": namespace,
+            "title": title or offer_id,
+            "slug": slug,
+            "description": el.get("description") or "",
+            "image": _pick_image(el),
+        }
+        if cur_win is not None:
+            item = dict(base)
+            item["start"] = iso_local(cur_win[0].astimezone())
+            item["end"] = iso_local(cur_win[1].astimezone())
+            item["end_epoch"] = cur_win[1].timestamp()
+            out["current"].append(item)
+            seen.add(offer_id)
+        elif up_win is not None and offer_id not in seen:
+            item = dict(base)
+            item["start"] = iso_local(up_win[0].astimezone())
+            item["end"] = iso_local(up_win[1].astimezone())
+            item["start_epoch"] = up_win[0].timestamp()
+            out["upcoming"].append(item)
+    out["current"].sort(key=lambda g: (g.get("end_epoch", 0), g["title"]))
+    out["upcoming"].sort(key=lambda g: (g.get("start_epoch", 0), g["title"]))
+    return out
+
+
+def purchase_url(game):
+    return PURCHASE_URL_TEMPLATE.format(namespace=game["namespace"], offer_id=game["offer_id"])
+
+
+# ---------------------------------------------------------------------------
+# 页面状态判断
+# ---------------------------------------------------------------------------
+def page_flags(snap):
+    text = (snap or {}).get("text") or ""
+    href = (snap or {}).get("href") or ""
+    low = text.lower()
+    href_low = href.lower()
+    return {
+        "href": href,
+        "text": text,
+        "not_logged_in": any(m in href_low for m in LOGIN_MARKERS),
+        "security_check": any(m in low or m in href_low for m in SECURITY_CHECK_MARKERS),
+        "already_owned": any(m in low for m in ALREADY_OWNED_MARKERS),
+        "unavailable": any(m in low for m in UNAVAILABLE_MARKERS),
+        "captcha": any(m in low for m in CAPTCHA_MARKERS),
+        "success": any(m in low for m in SUCCESS_MARKERS) or any(m in href_low for m in SUCCESS_URL_MARKERS),
+    }
+
+
+def check_login(page, cfg, log):
+    """打开 Epic 账号页判断登录态：已登录会停留在 /account/personal，未登录会跳到 /id/login。"""
+    timeout = max(10, cfg.int("PAGE_TIMEOUT", 45))
+    snap = page.goto(EPIC_ACCOUNT_URL, timeout=timeout)
+    deadline = time.time() + timeout
+    while True:
+        flags = page_flags(snap)
+        if flags["not_logged_in"]:
+            return "not_logged_in", "未登录（跳转到 Epic 登录页）"
+        if flags["security_check"]:
+            return "security_check", "被 Epic / Cloudflare 安全验证拦截"
+        if (
+            snap.get("readyState") == "complete"
+            and "/account" in flags["href"]
+            and len(flags["text"]) > 30
+            and not flags["not_logged_in"]
+        ):
+            return "logged_in", "已登录"
+        if time.time() >= deadline:
+            break
+        time.sleep(1.2)
+        try:
+            snap = page.snapshot()
+        except Exception:  # noqa: BLE001
+            pass
+    if "/id/login" in (snap.get("href") or ""):
+        return "not_logged_in", "未登录（跳转到 Epic 登录页）"
+    return "unknown", f"无法确认登录态（当前页面 {snap.get('href') or '未知'}）"
+
+
+# ---------------------------------------------------------------------------
+# 单个游戏领取
+# ---------------------------------------------------------------------------
+def make_result(game, status, reason_cn="", detail="", snippet=""):
+    return {
+        "offer_id": game.get("offer_id"),
+        "namespace": game.get("namespace"),
+        "title": game.get("title"),
+        "status": status,          # claimed / already_owned / unavailable_region / failed / dry_run / skipped
+        "reason": reason_cn,
+        "detail": truncate(detail, 500),
+        "snippet": truncate(snippet, 400),
+    }
+
+
+def _wait_for_button(page, cfg, log):
+    """在结算页等待「下订单 / Place Order」等主按钮出现；返回 (btn, snap, flags)。"""
+    timeout = max(10, cfg.int("PAGE_TIMEOUT", 45))
+    deadline = time.time() + timeout
+    snap = page.snapshot()
+    while True:
+        flags = page_flags(snap)
+        if flags["not_logged_in"] or flags["security_check"] or flags["already_owned"] or flags["unavailable"]:
+            return None, snap, flags
+        btn = page.find_clickable(ORDER_BUTTON_LABELS)
+        if btn.get("ok"):
+            return btn, snap, flags
+        if time.time() >= deadline:
+            return None, snap, flags
+        time.sleep(1.2)
+        try:
+            snap = page.snapshot()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _wait_for_order_result(page, cfg, log, btn):
+    """点击下单后轮询订单结果。返回 (status, reason_cn, detail, snap)。"""
+    timeout = max(15, cfg.int("CLAIM_TIMEOUT", 75))
+    deadline = time.time() + timeout
+    clicks = 0
+    next_reclick = time.time() + 18
+    while True:
+        time.sleep(1.5)
+        try:
+            snap = page.snapshot()
+        except Exception as exc:  # noqa: BLE001
+            snap = {"href": "", "text": "", "error": str(exc)}
+        flags = page_flags(snap)
+        err = page.error_text()
+        if flags["success"] and not err:
+            return "claimed", "领取成功", "", snap
+        if err and any(p in err.lower() for p in ERROR_PHRASES):
+            return "failed", "Epic 订单页报错", err, snap
+        if flags["not_logged_in"]:
+            return "failed", "登录态失效（被跳转到登录页）", "", snap
+        if flags["security_check"]:
+            return "failed", "下单后遇到安全验证 / 人机校验", "请在 Chrome 浏览器里打开 Epic 免费游戏页手动完成一次领取", snap
+        if flags["captcha"]:
+            return "failed", "下单后出现验证码", "请在 Chrome 浏览器里手动完成这次领取（或稍后自动重试）", snap
+        if flags["already_owned"]:
+            return "already_owned", "已在库中", "", snap
+        if time.time() >= deadline:
+            return "failed", "等待订单结果超时", f"最后页面: {snap.get('href') or '未知'}", snap
+        # 偶尔按钮被遮挡/首次点击未命中：隔一段时间再点一次（最多 2 次）
+        if time.time() >= next_reclick and clicks < 2:
+            coords = page.find_clickable(ORDER_BUTTON_LABELS)
+            if coords.get("ok") and not err:
+                page.click_at(coords["x"], coords["y"])
+                clicks += 1
+                next_reclick = time.time() + 20
+                log(f"  页面仍显示下单按钮，已重新点击（第 {clicks + 1} 次）")
+
+
+def claim_one(page, game, cfg, log, dry_run=False, debug_dir=None):
+    url = purchase_url(game)
+    log(f"→ 处理《{game['title']}》（免费至 {game.get('end', '?')}）")
+    page.goto("about:blank", timeout=10)
+    page.goto(url, timeout=max(10, cfg.int("PAGE_TIMEOUT", 45)))
+    btn, snap, flags = _wait_for_button(page, cfg, log)
+    if flags.get("not_logged_in"):
+        return make_result(game, "failed", "未登录 Epic 账号", "结算页跳转到登录页；请先在 Chrome 浏览器登录 epicgames.com", snap.get("text"))
+    if flags.get("security_check"):
+        return make_result(game, "failed", "被安全验证拦截", "请在 Chrome 浏览器里打开 store.epicgames.com 看是否出现人机验证", snap.get("text"))
+    if flags.get("already_owned"):
+        return make_result(game, "already_owned", "已在库中", "", "")
+    if flags.get("unavailable"):
+        return make_result(game, "unavailable_region", "当前账号所在地区不可领取", "", snap.get("text"))
+    if not btn:
+        _dump_debug(debug_dir, game, snap, suffix="-fail")
+        return make_result(game, "failed", "结算页未找到下单/获取按钮",
+                           f"页面可能改版或被拦截（{snap.get('href') or '空页面'}）", snap.get("text"))
+
+    # 有同意条款勾选框时先勾选（没有就跳过）
+    cb = page.find_unchecked_checkbox()
+    if cb.get("ok"):
+        page.click_at(cb["x"], cb["y"])
+        time.sleep(0.4)
+
+    if dry_run:
+        log(f"  [dry-run] 找到按钮「{btn.get('text')}」，不实际点击")
+        return make_result(game, "dry_run", "dry-run：已定位下单按钮，未点击", f"按钮: {btn.get('text')}")
+
+    log(f"  点击按钮「{btn.get('text')}」…")
+    page.click_at(btn["x"], btn["y"])
+    status, reason, detail, snap2 = _wait_for_order_result(page, cfg, log, btn)
+    if status == "failed":
+        _dump_debug(debug_dir, game, snap2, suffix="-fail")
+    log(f"  结果: {status} {reason} {('— ' + detail) if detail else ''}")
+    return make_result(game, status, reason, detail, (snap2 or {}).get("text") if status == "failed" else "")
+
+
+def _dump_debug(debug_dir, game, snap, suffix=""):
+    if not debug_dir:
+        return
+    try:
+        os.makedirs(debug_dir, exist_ok=True)
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{game.get('offer_id', 'unknown')[:8]}{suffix}.txt"
+        path = os.path.join(debug_dir, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"title: {game.get('title')}\n")
+            fh.write(f"href: {snap.get('href')}\n")
+            fh.write(f"readyState: {snap.get('readyState')}\n\n")
+            fh.write((snap.get("text") or "")[:8000])
+        return path
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 状态文件
+# ---------------------------------------------------------------------------
+class State:
+    def __init__(self, path):
+        self.path = path
+        self.data = {"version": 1, "offers": {}, "history": [], "last_run": {}, "notify": {}, "next_run_ts": 0, "next_retry_ts": 0}
+
+    @classmethod
+    def load(cls, path):
+        st = cls(path)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                st.data.update(data)
+                if not isinstance(st.data.get("offers"), dict):
+                    st.data["offers"] = {}
+                if not isinstance(st.data.get("notify"), dict):
+                    st.data["notify"] = {}
+                if not isinstance(st.data.get("history"), list):
+                    st.data["history"] = []
+        except (OSError, ValueError):
+            pass
+        return st
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def record(self, game, result, now=None):
+        now = now or now_local()
+        prev = self.data["offers"].get(game["offer_id"], {})
+        entry = {
+            "offer_id": game["offer_id"],
+            "namespace": game["namespace"],
+            "title": game["title"],
+            "status": result["status"],
+            "reason": result.get("reason", ""),
+            "detail": result.get("detail", ""),
+            "promo_end": game.get("end", prev.get("promo_end", "")),
+            "updated_at": iso_local(now),
+            "first_seen": prev.get("first_seen", iso_local(now)),
+        }
+        self.data["offers"][game["offer_id"]] = entry
+        if result["status"] in ("claimed", "already_owned"):
+            history = self.data["history"]
+            if not any(h.get("offer_id") == game["offer_id"] and h.get("promo_end") == game.get("end") for h in history):
+                history.append({
+                    "offer_id": game["offer_id"], "title": game["title"], "status": result["status"],
+                    "promo_end": game.get("end", ""), "time": iso_local(now),
+                })
+                del history[:-300]
+
+    def is_done(self, game):
+        entry = self.data["offers"].get(game["offer_id"]) or {}
+        if entry.get("status") not in ("claimed", "already_owned", "unavailable_region"):
+            return False
+        # 同一场免费活动（结束时间一致）才认为已完成；新的轮次重新尝试
+        prev_end = entry.get("promo_end") or ""
+        cur_end = game.get("end", "")
+        return (not prev_end) or (not cur_end) or prev_end == cur_end
+
+
+# ---------------------------------------------------------------------------
+# Webhook Hub 通知
+# ---------------------------------------------------------------------------
+def webhook_signature(failures):
+    items = sorted({f"{f.get('offer_id', '')}:{f.get('reason', '')}" for f in failures})
+    return "|".join(items)[:500]
+
+
+def build_failure_payload(failures, run_info, now=None):
+    now = now or now_local()
+    names = "；".join(f"{f.get('title', '?')}（{f.get('reason') or '未知原因'}）" for f in failures[:6])
+    extra = f" 等 {len(failures)} 个" if len(failures) > 6 else ""
+    message = f"Epic 免费游戏领取失败：{names}{extra}。时间 {now.strftime('%Y-%m-%d %H:%M:%S')}，详情见 NAS 日志 {run_info.get('log_hint', '')}"
+    return {
+        "source": APP_NAME,
+        "app": f"{APP_NAME}/{APP_VERSION}",
+        "event": "claim_failed",
+        "level": "error",
+        "message": truncate(message, 1500),
+        "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "host": socket.gethostname(),
+        "failures": [
+            {"offer_id": f.get("offer_id"), "title": f.get("title"), "reason": f.get("reason"), "detail": truncate(f.get("detail", ""), 200)}
+            for f in failures[:20]
+        ],
+        "total_failures": len(failures),
+    }
+
+
+def build_success_payload(results, now=None):
+    now = now or now_local()
+    claimed = [r.get("title") for r in results if r.get("status") == "claimed"]
+    message = "Epic 免费游戏领取成功：" + "、".join(claimed) if claimed else "Epic 免费游戏检查完成：没有需要新领取的游戏"
+    return {
+        "source": APP_NAME,
+        "app": f"{APP_NAME}/{APP_VERSION}",
+        "event": "claim_success",
+        "level": "info",
+        "message": truncate(message, 1000),
+        "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "host": socket.gethostname(),
+        "claimed": claimed,
+    }
+
+
+def post_webhook(cfg, payload, log):
+    url = (cfg.get("WEBHOOK_URL") or "").strip()
+    if not url:
+        log("未配置 WEBHOOK_URL，跳过 Webhook Hub 通知", "WARN")
+        return False
+    if not url.lower().startswith(("http://", "https://")):
+        log("WEBHOOK_URL 不是合法的 http(s) 地址，跳过通知", "WARN")
+        return False
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+        },
+    )
+    timeout = max(3, cfg.int("WEBHOOK_TIMEOUT", 10))
+    try:
+        with _HTTP_OPENER.open(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "replace")[:200]
+            ok = 200 <= resp.status < 300
+            log(f"Webhook Hub 通知{'成功' if ok else '失败'}（HTTP {resp.status}，{mask_secret(url)}）")
+            return ok
+    except Exception as exc:  # noqa: BLE001
+        log(f"Webhook Hub 通知失败（{mask_secret(url)}）: {exc}", "WARN")
+        return False
+
+
+def notify_failures(cfg, state, failures, run_info, log, force=False):
+    if not failures:
+        return
+    url = (cfg.get("WEBHOOK_URL") or "").strip()
+    if not url:
+        log("未配置 WEBHOOK_URL：失败通知只写本地日志（可在 epic-claimer.env 配置后生效）", "WARN")
+        return
+    sig = webhook_signature(failures)
+    cooldown = max(0, cfg.int("NOTIFY_COOLDOWN_HOURS", 12)) * 3600
+    now_ts = time.time()
+    last = float(state.data["notify"].get(sig) or 0)
+    if not force and cooldown and now_ts - last < cooldown:
+        log(f"相同失败 {int((now_ts - last) // 60)} 分钟前已通知过，冷却期内不再重复推送")
+        return
+    ok = post_webhook(cfg, build_failure_payload(failures, run_info), log)
+    if ok:
+        state.data["notify"][sig] = now_ts
+        # 只保留最近 100 条通知去重记录
+        if len(state.data["notify"]) > 100:
+            for k in sorted(state.data["notify"], key=lambda k: state.data["notify"][k])[:-100]:
+                state.data["notify"].pop(k, None)
+
+
+# ---------------------------------------------------------------------------
+# 单次运行
+# ---------------------------------------------------------------------------
+def run_once(cfg, state, log, dry_run=False, check_only=False):
+    started = time.time()
+    now = now_local()
+    log(f"===== 开始检查 Epic 免费游戏（{now.strftime('%Y-%m-%d %H:%M:%S')}）{' [dry-run]' if dry_run else ''} =====")
+
+    try:
+        payload = fetch_free_games(cfg)
+    except Exception as exc:  # noqa: BLE001
+        log(f"获取 Epic 免费游戏列表失败: {exc}", "ERROR")
+        failures = [{"offer_id": "epic-api", "title": "Epic 免费游戏接口", "reason": "免费游戏列表接口请求失败", "detail": str(exc)}]
+        notify_failures(cfg, state, failures, {"log_hint": os.path.join(cfg.data_dir, "logs")}, log)
+        state.data["last_run"] = {"time": iso_local(now), "status": "api_error", "error": str(exc), "duration_s": round(time.time() - started, 1)}
+        state.data["next_retry_ts"] = time.time() + max(5, cfg.int("RETRY_COOLDOWN_MIN", 180)) * 60
+        state.save()
+        return 1
+
+    games = parse_free_games(payload, now)
+    current, upcoming = games["current"], games["upcoming"]
+    log(f"当前免费 {len(current)} 个" + (": " + "、".join(g["title"] for g in current) if current else "（暂无）"))
+    if upcoming:
+        log("即将免费: " + "、".join(f"{g['title']}（{g['start']} 起）" for g in upcoming[:5]))
+
+    state.data["last_offers"] = {"time": iso_local(now), "current": current, "upcoming": upcoming}
+
+    if not current:
+        log("当前没有可领取的免费游戏，本次结束")
+        state.data["last_run"] = {"time": iso_local(now), "status": "no_free_games", "duration_s": round(time.time() - started, 1)}
+        state.data["next_retry_ts"] = 0
+        state.save()
+        return 0
+
+    pending = [g for g in current if not state.is_done(g)]
+    done_already = [g for g in current if state.is_done(g)]
+    if done_already:
+        log("本地记录已完成（跳过）: " + "、".join(g["title"] for g in done_already))
+
+    results, failures = [], []
+
+    if not pending:
+        log("当前免费游戏均已完成，本次无需打开浏览器")
+        state.data["last_run"] = {"time": iso_local(now), "status": "all_done", "duration_s": round(time.time() - started, 1)}
+        state.data["next_retry_ts"] = 0
+        state.save()
+        return 0
+
+    # ---- CDP / 浏览器 ----
+    try:
+        ver = cdp_version()
+        browser_name = ver.get("Browser") or "未知"
+        log(f"CDP 已连通: {cdp_base()}（{browser_name}）")
+    except Exception as exc:  # noqa: BLE001
+        log(f"无法连接 Chrome 浏览器 CDP（{cdp_base()}）: {exc}", "ERROR")
+        failures = [dict(make_result(g, "failed", "Chrome 浏览器 CDP 不可达", f"请确认飞牛「Chrome 浏览器」应用已安装并在运行（{exc}）")) for g in pending]
+        if check_only:
+            log("检查结果：CDP 不可达（--check 只做诊断，不记录状态、不发通知）")
+            return 1
+        for g, f in zip(pending, failures):
+            state.record(g, f, now)
+        _finish_run(cfg, state, log, started, results, failures, "browser_unreachable")
+        return 1
+
+    debug_dir = os.path.join(cfg.data_dir, "debug")
+    tab = None
+    page = None
+    try:
+        tab = cdp_new_tab("about:blank")
+        page = Page(tab, log)
+        login_state, login_detail = check_login(page, cfg, log)
+        log(f"Epic 登录态: {login_state}（{login_detail}）")
+        if check_only and not pending:
+            pass
+        if login_state != "logged_in":
+            reason_map = {
+                "not_logged_in": ("未登录 Epic 账号", "请在飞牛「Chrome 浏览器」里打开 https://www.epicgames.com 登录一次 Epic 账号"),
+                "security_check": ("被安全验证拦截", "Chrome 浏览器打开 store.epicgames.com 出现人机验证时需要手动通过一次"),
+            }
+            reason, hint = reason_map.get(login_state, ("无法确认 Epic 登录态", login_detail))
+            if check_only:
+                log(f"检查结果：CDP 可用，但 Epic 登录态异常 —— {reason}（{login_detail}）；--check 只做诊断，不记录状态、不发通知")
+                return 1
+            failures = [dict(make_result(g, "failed", reason, hint)) for g in pending]
+            for g, f in zip(pending, failures):
+                state.record(g, f, now)
+            _finish_run(cfg, state, log, started, results, failures, login_state)
+            return 1
+
+        if check_only:
+            log("检查完成：CDP 可用、Epic 已登录、" + str(len(pending)) + " 个免费游戏待领取（--check 不实际领取）")
+            state.data["last_run"] = {"time": iso_local(now), "status": "check_ok", "pending": len(pending), "duration_s": round(time.time() - started, 1)}
+            state.save()
+            return 0
+
+        limit = max(0, cfg.int("MAX_CLAIMS_PER_RUN", 0))
+        todo = pending[:limit] if limit else pending
+        for g in todo:
+            try:
+                res = claim_one(page, g, cfg, log, dry_run=dry_run, debug_dir=debug_dir)
+            except Exception as exc:  # noqa: BLE001
+                log(f"领取《{g['title']}》异常: {exc}", "ERROR")
+                res = make_result(g, "failed", "脚本异常", str(exc))
+            results.append(res)
+            state.record(g, res, now)
+            if res["status"] == "failed":
+                failures.append(res)
+            state.save()
+    except Exception as exc:  # noqa: BLE001
+        log(f"领取流程异常: {exc}\n{traceback.format_exc()}", "ERROR")
+        attempted = {r["offer_id"] for r in results}
+        for g in pending:
+            if g["offer_id"] not in attempted:
+                r = make_result(g, "failed", "领取流程异常", str(exc))
+                results.append(r)
+                state.record(g, r, now)
+                failures.append(r)
+    finally:
+        if page:
+            page.close()
+        cdp_close_tab(tab.get("id") if tab else None, log)
+
+    _finish_run(cfg, state, log, started, results, failures, "ok")
+    return 1 if failures else 0
+
+
+def _finish_run(cfg, state, log, started, results, failures, status):
+    now_ts = time.time()
+    pending_retry = [r for r in results if r["status"] not in ("claimed", "already_owned", "unavailable_region", "dry_run")]
+    state.data["last_run"] = {
+        "time": iso_local(),
+        "status": status,
+        "results": [{k: r.get(k) for k in ("offer_id", "title", "status", "reason", "detail")} for r in results],
+        "failures": len(failures),
+        "duration_s": round(now_ts - started, 1),
+    }
+    state.data["next_retry_ts"] = (now_ts + max(5, cfg.int("RETRY_COOLDOWN_MIN", 180)) * 60) if (pending_retry or failures) else 0
+    notify_failures(cfg, state, failures, {"log_hint": os.path.join(cfg.data_dir, "logs")}, log)
+    if cfg.bool("NOTIFY_SUCCESS") and any(r["status"] == "claimed" for r in results):
+        post_webhook(cfg, build_success_payload(results), log)
+    claimed = [r["title"] for r in results if r["status"] == "claimed"]
+    owned = [r["title"] for r in results if r["status"] == "already_owned"]
+    log(
+        "本次完成: "
+        + (f"新领取 {len(claimed)} 个（{'、'.join(claimed)}）" if claimed else "新领取 0 个")
+        + (f"，已在库 {len(owned)} 个" if owned else "")
+        + (f"，失败 {len(failures)} 个" if failures else "")
+        + f"，耗时 {round(now_ts - started, 1)}s"
+    )
+    state.save()
+
+
+# ---------------------------------------------------------------------------
+# 守护进程
+# ---------------------------------------------------------------------------
+def compute_next_scheduled(now, run_times):
+    """返回下一次计划运行时间戳；没有配置 RUN_TIMES 时返回 0（仅靠启动运行 + 失败重试）。"""
+    candidates = []
+    for hh, mm in run_times:
+        for add_days in (0, 1):
+            dt = (now + timedelta(days=add_days)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if dt > now:
+                candidates.append(dt)
+    return min(candidates).timestamp() if candidates else 0
+
+
+def daemon_loop(cfg, log):
+    log(f"守护进程启动（{APP_NAME} {APP_VERSION}），CDP={cdp_base()}，数据目录={cfg.data_dir}")
+    state_path = os.path.join(cfg.data_dir, "state.json")
+    state = State.load(state_path)
+    run_times = cfg.run_times()
+    log("每日计划时间: " + (", ".join(f"{h:02d}:{m:02d}" for h, m in run_times) if run_times else "（未配置）"))
+
+    # 首次启动（从未运行过）→ 延迟一小会儿后立即试跑一次，方便安装后马上看到结果/告警
+    if not state.data.get("last_run"):
+        delay = max(1, cfg.int("DAEMON_START_DELAY_SEC", 15))
+        state.data["next_run_ts"] = time.time() + delay
+        state.save()
+
+    while True:
+        try:
+            state = State.load(state_path)
+            now_ts = time.time()
+            now = now_local()
+            next_run = float(state.data.get("next_run_ts") or 0)
+            if next_run and next_run <= now_ts:
+                run_once(cfg, state, log, dry_run=cfg.bool("DRY_RUN"))
+                state = State.load(state_path)
+                state.data["next_run_ts"] = compute_next_scheduled(now_local(), run_times)
+                state.save()
+            else:
+                next_retry = float(state.data.get("next_retry_ts") or 0)
+                if next_retry and next_retry <= now_ts:
+                    log("到达失败重试时间，重新尝试领取")
+                    run_once(cfg, state, log, dry_run=cfg.bool("DRY_RUN"))
+                    state = State.load(state_path)
+                    if not state.data.get("next_run_ts"):
+                        state.data["next_run_ts"] = compute_next_scheduled(now_local(), run_times)
+                    state.save()
+        except KeyboardInterrupt:
+            log("收到中断信号，守护进程退出")
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            log(f"守护进程循环异常（忽略并继续）: {exc}\n{traceback.format_exc()}", "ERROR")
+        time.sleep(20)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def default_data_dir():
+    env = os.environ.get("EPIC_CLAIMER_DATA_DIR")
+    if env:
+        return env
+    pkgvar = os.environ.get("TRIM_PKGVAR")
+    if pkgvar:
+        return pkgvar
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+
+
+def print_status(cfg, state, log):
+    print(f"{APP_NAME} {APP_VERSION}")
+    print(f"数据目录: {cfg.data_dir}")
+    print(f"配置文件: {cfg.env_file}（{'存在' if os.path.exists(cfg.env_file) else '未创建，使用默认值'}）")
+    print(f"CDP: {cdp_base()}  Webhook: {mask_secret(cfg.get('WEBHOOK_URL'))}")
+    print(f"每日计划: {cfg.get('RUN_TIMES')}  重试冷却: {cfg.get('RETRY_COOLDOWN_MIN')} 分钟")
+    lr = state.data.get("last_run") or {}
+    print(f"上次运行: {lr.get('time', '从未')}  状态: {lr.get('status', '-')}")
+    for r in lr.get("results") or []:
+        print(f"  - {r.get('title')}: {r.get('status')} {r.get('reason') or ''}")
+    nxt = compute_next_scheduled(now_local(), cfg.run_times())
+    if nxt:
+        print("下次计划运行: " + datetime.fromtimestamp(nxt).astimezone().strftime("%Y-%m-%d %H:%M:%S"))
+    retry = float(state.data.get("next_retry_ts") or 0)
+    if retry and retry > time.time():
+        print("失败重试时间: " + datetime.fromtimestamp(retry).astimezone().strftime("%Y-%m-%d %H:%M:%S"))
+    history = state.data.get("history") or []
+    if history:
+        print(f"领取历史（最近 {min(10, len(history))} 条）:")
+        for h in history[-10:]:
+            print(f"  - {h.get('time')} {h.get('title')} [{h.get('status')}]")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Epic 免费游戏自动领取（fnOS 原生，CDP 复用飞牛 Chrome 浏览器）")
+    ap.add_argument("--check", action="store_true", help="只检查免费列表 / CDP / 登录态，不领取")
+    ap.add_argument("--once", action="store_true", help="领取一次后退出")
+    ap.add_argument("--daemon", action="store_true", help="常驻守护：按 RUN_TIMES 计划与失败重试冷却自动运行")
+    ap.add_argument("--dry-run", action="store_true", help="只走到下单按钮，不真正点击下单")
+    ap.add_argument("--status", action="store_true", help="显示配置与本地状态摘要")
+    ap.add_argument("--test-webhook", action="store_true", help="向 WEBHOOK_URL 发一条测试消息")
+    ap.add_argument("--version", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.version:
+        print(f"{APP_NAME} {APP_VERSION}")
+        return 0
+
+    data_dir = default_data_dir()
+    os.makedirs(data_dir, exist_ok=True)
+    cfg = Config.load(data_dir)
+    configure_cdp(cfg)
+    log = Logger(log_path=os.path.join(data_dir, "logs", "claimer.log"), echo=not args.daemon)
+    state_path = os.path.join(data_dir, "state.json")
+
+    if args.status:
+        print_status(cfg, State.load(state_path), log)
+        return 0
+
+    if args.test_webhook:
+        payload = {
+            "source": APP_NAME, "app": f"{APP_NAME}/{APP_VERSION}", "event": "test", "level": "info",
+            "message": "Epic 免费游戏领取器 Webhook 测试消息（不是真正的领取失败）",
+            "time": now_local().strftime("%Y-%m-%d %H:%M:%S"), "host": socket.gethostname(),
+        }
+        return 0 if post_webhook(cfg, payload, log) else 1
+
+    if args.daemon:
+        cfg["RUN_TIMES"] = cfg.get("RUN_TIMES", DEFAULTS["RUN_TIMES"])
+        return daemon_loop(cfg, log)
+
+    if args.check or args.once:
+        state = State.load(state_path)
+        dry = args.dry_run or cfg.bool("DRY_RUN")
+        rc = run_once(cfg, state, log, dry_run=dry, check_only=args.check)
+        if args.once and not args.check:
+            state = State.load(state_path)
+            state.data["next_run_ts"] = compute_next_scheduled(now_local(), cfg.run_times())
+            state.save()
+        return rc
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as _exc:  # noqa: BLE001
+        sys.stderr.write("fatal: " + traceback.format_exc())
+        sys.exit(1)

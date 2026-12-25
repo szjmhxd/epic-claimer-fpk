@@ -1,0 +1,47 @@
+#!/bin/bash
+# 安装后初始化：建日志目录、补权限、生成默认配置（不覆盖已有配置）。
+set -u
+APP_DIR="${TRIM_APPDEST:-/var/apps/epic-claimer/target}"
+DATA_DIR="${TRIM_PKGVAR:-/var/apps/epic-claimer/var}"
+ENV_FILE="${DATA_DIR}/epic-claimer.env"
+mkdir -p "${DATA_DIR}/logs" "${DATA_DIR}/debug" 2>/dev/null
+if [ ! -f "${APP_DIR}/epic-claimer.py" ]; then
+  echo "应用文件不完整：缺少 ${APP_DIR}/epic-claimer.py，请重新安装。" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+  exit 1
+fi
+chmod 755 "${APP_DIR}/epic-claimer.py" 2>/dev/null || true
+if [ ! -f "${ENV_FILE}" ]; then
+  cat > "${ENV_FILE}" <<'EOF'
+# Epic 免费游戏领取（epic-claimer）配置文件
+# 修改后需在应用中心重启本应用生效。所有配置也可留空使用默认值。
+
+# 飞牛「Chrome 浏览器」(fygo-browser) 的 CDP 网关（只监听回环，默认即可）
+# CDP_BASE=http://127.0.0.1:16002
+
+# Webhook Hub 会话接收 URL（含 Token）。留空则失败只写本地日志、不发通知。
+# 获取方式：运行 scripts/setup_webhook_hub.py --key whk_... 自动创建会话与失败提醒任务并打印该 URL
+# WEBHOOK_URL=http://100.100.10.77:8787/hook/epic-claimer/<token>
+
+# 每天定时领取的时刻（本地时间，逗号分隔）；当前有免费游戏且上次失败/未完成时还会按重试冷却自动重试
+RUN_TIMES=09:20,21:20
+
+# 失败 / 未登录后的重试间隔（分钟）
+RETRY_COOLDOWN_MIN=180
+
+# 同一失败原因的 Webhook 通知冷却（小时），避免反复打扰
+NOTIFY_COOLDOWN_HOURS=12
+
+# 置 1 时领取成功也发一条 Webhook 消息（默认只发失败通知）
+NOTIFY_SUCCESS=0
+
+# 置 1 时只走到「下单」按钮，不真正点击（调试用）
+DRY_RUN=0
+
+# 区域与语言（默认中国大陆 / 简体中文）
+COUNTRY=CN
+LOCALE=zh-CN
+EOF
+fi
+chmod 600 "${ENV_FILE}" 2>/dev/null || true
+echo "[$(date '+%F %T')] installed v${TRIM_APPVER:-unknown} arch=$(uname -m)" >> "${DATA_DIR}/logs/lifecycle.log" 2>/dev/null
+exit 0

@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""epic-claimer 纯函数单元测试（标准库 unittest，不依赖浏览器/网络）。"""
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP_PATH = os.path.join(HERE, "..", "vendor", "app", "epic-claimer.py")
+
+spec = importlib.util.spec_from_file_location("epic_claimer", APP_PATH)
+epic = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(epic)
+
+TZ = timezone(timedelta(hours=8))
+
+
+def iso_utc(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def make_payload(now):
+    """构造与 Epic freeGamesPromotions 真实返回结构一致的示例数据。"""
+    return {
+        "data": {
+            "Catalog": {
+                "searchStore": {
+                    "elements": [
+                        {
+                            "title": "Current Free Game",
+                            "id": "offer-current-1",
+                            "namespace": "ns-1",
+                            "productSlug": "current-free-game",
+                            "description": "free now",
+                            "keyImages": [{"url": "https://img/1.jpg", "type": "OfferImageWide"}],
+                            "price": {"totalPrice": {"discountPrice": 0, "originalPrice": 0}},
+                            "promotions": {
+                                "promotionalOffers": [
+                                    {
+                                        "promotionalOffers": [
+                                            {
+                                                "startDate": iso_utc(now - timedelta(hours=1)),
+                                                "endDate": iso_utc(now + timedelta(hours=20)),
+                                                "discountSetting": {"discountType": "PERCENTAGE", "discountPercentage": 0},
+                                            }
+                                        ]
+                                    }
+                                ],
+                                "upcomingPromotionalOffers": [],
+                            },
+                        },
+                        {
+                            "title": "Upcoming Free Game",
+                            "id": "offer-upcoming-1",
+                            "namespace": "ns-1",
+                            "productSlug": "upcoming-free-game",
+                            "price": {"totalPrice": {"discountPrice": 0}},
+                            "promotions": {
+                                "promotionalOffers": [],
+                                "upcomingPromotionalOffers": [
+                                    {
+                                        "promotionalOffers": [
+                                            {
+                                                "startDate": iso_utc(now + timedelta(days=1)),
+                                                "endDate": iso_utc(now + timedelta(days=2)),
+                                                "discountSetting": {"discountType": "PERCENTAGE", "discountPercentage": 0},
+                                            }
+                                        ]
+                                    }
+                                ],
+                            },
+                        },
+                        {
+                            # 促销已结束：不应出现
+                            "title": "Expired Free Game",
+                            "id": "offer-expired",
+                            "namespace": "ns-1",
+                            "price": {"totalPrice": {"discountPrice": 0}},
+                            "promotions": {
+                                "promotionalOffers": [
+                                    {
+                                        "promotionalOffers": [
+                                            {
+                                                "startDate": iso_utc(now - timedelta(days=2)),
+                                                "endDate": iso_utc(now - timedelta(days=1)),
+                                                "discountSetting": {"discountPercentage": 0},
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                        },
+                        {
+                            # 打折但不是 100% 免费（discountPercentage=50）
+                            "title": "Half Price Game",
+                            "id": "offer-half",
+                            "namespace": "ns-1",
+                            "price": {"totalPrice": {"discountPrice": 0}},
+                            "promotions": {
+                                "promotionalOffers": [
+                                    {
+                                        "promotionalOffers": [
+                                            {
+                                                "startDate": iso_utc(now - timedelta(hours=1)),
+                                                "endDate": iso_utc(now + timedelta(hours=1)),
+                                                "discountSetting": {"discountPercentage": 50},
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                        },
+                        {
+                            # 未公布的占位条目（如 Mystery Game）：无促销信息
+                            "title": "Mystery Game 10 - Holiday Sale 2026",
+                            "id": "offer-mystery",
+                            "namespace": "ns-1",
+                            "productSlug": [],
+                            "price": {"totalPrice": {"discountPrice": 0}},
+                            "promotions": {"promotionalOffers": [], "upcomingPromotionalOffers": []},
+                        },
+                        {
+                            # 重复 id 只保留一个
+                            "title": "Current Free Game (dup)",
+                            "id": "offer-current-1",
+                            "namespace": "ns-1",
+                            "price": {"totalPrice": {"discountPrice": 0}},
+                            "promotions": {
+                                "promotionalOffers": [
+                                    {
+                                        "promotionalOffers": [
+                                            {
+                                                "startDate": iso_utc(now - timedelta(hours=1)),
+                                                "endDate": iso_utc(now + timedelta(hours=20)),
+                                                "discountSetting": {"discountPercentage": 0},
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                        },
+                    ]
+                }
+            }
+        }
+    }
+
+
+class ParseFreeGamesTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 25, 20, 0, tzinfo=TZ)
+        self.result = epic.parse_free_games(make_payload(self.now), self.now)
+
+    def test_current_only_contains_active_100_percent_offers(self):
+        cur = self.result["current"]
+        self.assertEqual([g["offer_id"] for g in cur], ["offer-current-1"])
+        self.assertEqual(cur[0]["title"], "Current Free Game")
+        self.assertEqual(cur[0]["namespace"], "ns-1")
+        self.assertEqual(cur[0]["image"], "https://img/1.jpg")
+
+    def test_upcoming_game_detected(self):
+        up = self.result["upcoming"]
+        self.assertEqual([g["offer_id"] for g in up], ["offer-upcoming-1"])
+        self.assertIn("start_epoch", up[0])
+
+    def test_bad_payload_returns_empty(self):
+        self.assertEqual(epic.parse_free_games({}, self.now), {"current": [], "upcoming": []})
+        self.assertEqual(epic.parse_free_games(None, self.now), {"current": [], "upcoming": []})
+
+    def test_real_world_sample_shape(self):
+        """用真实接口响应片段（2026-12-25：Sea of Stars 免费 + 神秘游戏占位）验证解析。"""
+        now = datetime(2026, 12, 25, 16, 30, tzinfo=TZ)
+        payload = {
+            "data": {"Catalog": {"searchStore": {"elements": [
+                {
+                    "title": "Sea of Stars: Sunset Edition",
+                    "id": "b515df1279a240a493e3841f3e6a0dc3",
+                    "namespace": "d5241c76f178492ea1540fce45616757",
+                    "productSlug": "sea-of-stars-sunset-edition-c9cf97",
+                    "urlSlug": "holidaysale-mysterygame9-2026",
+                    "price": {"totalPrice": {"discountPrice": 0, "originalPrice": 0}},
+                    "promotions": {"promotionalOffers": [{"promotionalOffers": [{
+                        "startDate": "2026-12-24T16:00:00.000Z",
+                        "endDate": "2026-12-25T16:00:00.000Z",
+                        "discountSetting": {"discountType": "PERCENTAGE", "discountPercentage": 0},
+                    }]}], "upcomingPromotionalOffers": []},
+                },
+                {
+                    "title": "Mystery Game 10 - Holiday Sale 2026",
+                    "id": "b147a2be906141109b85a94b5a8d54e0",
+                    "namespace": "d5241c76f178492ea1540fce45616757",
+                    "productSlug": [],
+                    "price": {"totalPrice": {"discountPrice": 0}},
+                    "promotions": {"promotionalOffers": [], "upcomingPromotionalOffers": []},
+                },
+            ]}}},
+        }
+        out = epic.parse_free_games(payload, now)
+        self.assertEqual(len(out["current"]), 1)
+        self.assertEqual(out["current"][0]["title"], "Sea of Stars: Sunset Edition")
+        self.assertEqual(out["current"][0]["slug"], "sea-of-stars-sunset-edition-c9cf97")
+
+
+class PageFlagsTests(unittest.TestCase):
+    def snap(self, href="https://www.epicgames.com/store/purchase", text=""):
+        return {"href": href, "text": text}
+
+    def test_login_redirect(self):
+        f = epic.page_flags(self.snap(href="https://www.epicgames.com/id/login?redirectUrl=x"))
+        self.assertTrue(f["not_logged_in"])
+
+    def test_cloudflare_security_check(self):
+        f = epic.page_flags(self.snap(text="再进行一步操作 请完成安全检查以继续 challenges.cloudflare.com"))
+        self.assertTrue(f["security_check"])
+
+    def test_success_text(self):
+        f = epic.page_flags(self.snap(text="感谢您的购买！订单已确认"))
+        self.assertTrue(f["success"])
+
+    def test_already_owned(self):
+        f = epic.page_flags(self.snap(text="该产品已在您的库中"))
+        self.assertTrue(f["already_owned"] and not f["success"])
+
+    def test_captcha(self):
+        f = epic.page_flags(self.snap(text="请完成验证码以继续"))
+        self.assertTrue(f["captcha"])
+
+
+class MiscTests(unittest.TestCase):
+    def test_purchase_url(self):
+        game = {"offer_id": "b515df1279a240a493e3841f3e6a0dc3", "namespace": "d5241c76f178492ea1540fce45616757"}
+        url = epic.purchase_url(game)
+        self.assertTrue(url.startswith("https://www.epicgames.com/store/purchase?"))
+        self.assertIn("offers=1-d5241c76f178492ea1540fce45616757-b515df1279a240a493e3841f3e6a0dc3", url)
+        self.assertIn("showNavigation=true", url)
+
+    def test_mask_secret(self):
+        masked = epic.mask_secret("http://100.100.10.77:8787/hook/epic-claimer/SECRETTOKEN123456")
+        self.assertIn("/hook/epic-claimer/", masked)
+        self.assertNotIn("SECRETTOKEN123456", masked)
+        self.assertEqual(epic.mask_secret(""), "(未配置)")
+
+    def test_failure_payload_contains_keyword(self):
+        failures = [
+            {"offer_id": "a", "title": "Game A", "reason": "未登录 Epic 账号", "detail": "x" * 500},
+            {"offer_id": "b", "title": "Game B", "reason": "结算页未找到下单/获取按钮", "detail": ""},
+        ]
+        p = epic.build_failure_payload(failures, {"log_hint": "/tmp/logs"})
+        self.assertIn("领取失败", p["message"])
+        self.assertEqual(p["event"], "claim_failed")
+        self.assertEqual(p["total_failures"], 2)
+        self.assertIn("Game A", p["message"])
+        self.assertEqual(p["source"], "epic-claimer")
+        self.assertLess(len(p["failures"][0]["detail"]), 300)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_env_file_and_env_override(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "epic-claimer.env"), "w", encoding="utf-8") as fh:
+                fh.write('# comment\nRUN_TIMES=01:05, 23:55\nWEBHOOK_URL="http://127.0.0.1:8787/hook/a/b"\nRETRY_COOLDOWN_MIN=60\n')
+            cfg = epic.Config.load(d)
+            self.assertEqual(cfg.run_times(), [(1, 5), (23, 55)])
+            self.assertEqual(cfg["WEBHOOK_URL"], "http://127.0.0.1:8787/hook/a/b")
+            self.assertEqual(cfg.int("RETRY_COOLDOWN_MIN"), 60)
+            os.environ["RETRY_COOLDOWN_MIN"] = "99"
+            try:
+                cfg2 = epic.Config.load(d)
+                self.assertEqual(cfg2.int("RETRY_COOLDOWN_MIN"), 99)
+            finally:
+                os.environ.pop("RETRY_COOLDOWN_MIN", None)
+
+    def test_invalid_run_times_ignored(self):
+        cfg = epic.Config()
+        cfg["RUN_TIMES"] = "25:00, abc, 08:30，7:5"
+        self.assertEqual(cfg.run_times(), [(7, 5), (8, 30)])
+
+    def test_configure_cdp_host_header(self):
+        cfg = epic.Config()
+        cfg["CDP_BASE"] = "http://127.0.0.1:16002"
+        epic.configure_cdp(cfg)
+        self.assertEqual(epic.cdp_host_header(), "127.0.0.1:16002")
+        self.assertEqual(epic.rewrite_ws_url("ws://127.0.0.1:16003/devtools/page/ABC"),
+                         "ws://127.0.0.1:16002/devtools/page/ABC")
+        cfg["CDP_BASE"] = "http://192.168.1.5:9222"
+        epic.configure_cdp(cfg)
+        self.assertEqual(epic.cdp_host_header(), "127.0.0.1:9222")
+        self.assertEqual(epic.rewrite_ws_url("ws://127.0.0.1:9222/devtools/page/ABC"),
+                         "ws://192.168.1.5:9222/devtools/page/ABC")
+
+
+class StateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "state.json")
+        self.game = {"offer_id": "o1", "namespace": "n1", "title": "T1", "end": "2026-12-26T00:00:00+08:00"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_record_and_is_done_same_promo(self):
+        st = epic.State.load(self.path)
+        self.assertFalse(st.is_done(self.game))
+        st.record(self.game, {"status": "claimed", "reason": "", "detail": ""})
+        st.save()
+        st2 = epic.State.load(self.path)
+        self.assertTrue(st2.is_done(self.game))
+        self.assertEqual(len(st2.data["history"]), 1)
+        # 同一 offer 新的免费轮次（结束时间不同）需要重新尝试
+        new_round = dict(self.game, end="2026-13-01T00:00:00+08:00")
+        self.assertFalse(st2.is_done(new_round))
+
+    def test_failed_not_done(self):
+        st = epic.State.load(self.path)
+        st.record(self.game, {"status": "failed", "reason": "x", "detail": ""})
+        self.assertFalse(st.is_done(self.game))
+
+
+class NotifyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = epic.Config()
+        self.cfg.data_dir = self.tmp.name
+        self.cfg["WEBHOOK_URL"] = "http://127.0.0.1:1/hook/epic-claimer/tok"
+        self.cfg["NOTIFY_COOLDOWN_HOURS"] = "12"
+        self.state = epic.State(os.path.join(self.tmp.name, "state.json"))
+        self.payloads = []
+        self._orig_post = epic.post_webhook
+
+        def fake_post(cfg, payload, log):
+            self.payloads.append(payload)
+            return True
+
+        epic.post_webhook = fake_post
+        self.log = epic.Logger(None, echo=False)
+
+    def tearDown(self):
+        epic.post_webhook = self._orig_post
+        self.tmp.cleanup()
+
+    def test_cooldown_dedupes_same_failure(self):
+        failures = [{"offer_id": "o1", "title": "T1", "reason": "超时", "detail": ""}]
+        epic.notify_failures(self.cfg, self.state, failures, {"log_hint": "x"}, self.log)
+        epic.notify_failures(self.cfg, self.state, failures, {"log_hint": "x"}, self.log)
+        self.assertEqual(len(self.payloads), 1)
+        # 不同失败内容不受前一条冷却影响
+        failures2 = [{"offer_id": "o2", "title": "T2", "reason": "未登录 Epic 账号", "detail": ""}]
+        epic.notify_failures(self.cfg, self.state, failures2, {"log_hint": "x"}, self.log)
+        self.assertEqual(len(self.payloads), 2)
+        # force=True 可强制发出
+        epic.notify_failures(self.cfg, self.state, failures, {"log_hint": "x"}, self.log, force=True)
+        self.assertEqual(len(self.payloads), 3)
+
+    def test_no_webhook_url_no_post(self):
+        self.cfg["WEBHOOK_URL"] = ""
+        epic.notify_failures(self.cfg, self.state, [{"offer_id": "o1", "title": "T", "reason": "x"}], {}, self.log)
+        self.assertEqual(self.payloads, [])
+
+
+class DaemonScheduleTests(unittest.TestCase):
+    def test_compute_next_scheduled(self):
+        now = datetime(2026, 12, 25, 10, 0, tzinfo=TZ)
+        nxt = epic.compute_next_scheduled(now, [(9, 20), (21, 20)])
+        self.assertEqual(datetime.fromtimestamp(nxt, TZ).strftime("%Y-%m-%d %H:%M"), "2026-12-25 21:20")
+        nxt2 = epic.compute_next_scheduled(now, [(9, 20)])
+        self.assertEqual(datetime.fromtimestamp(nxt2, TZ).strftime("%Y-%m-%d %H:%M"), "2026-12-26 09:20")
+        self.assertEqual(epic.compute_next_scheduled(now, []), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

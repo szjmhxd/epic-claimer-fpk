@@ -1,0 +1,12 @@
+# 构建产物（Release 附件提供 fpk）
+dist/
+# 本地调试数据目录（state.json / 日志 / 配置）
+data/
+vendor/app/data/
+# Python
+__pycache__/
+*.pyc
+# 临时
+*.tmp
+*.log
+.DS_Store

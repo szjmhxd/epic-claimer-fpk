@@ -1,0 +1,13 @@
+#!/bin/bash
+# 安装前检查：root、python3 存在。
+set -u
+LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
+if [ "$(id -u)" != "0" ]; then
+  echo "Epic 免费游戏领取需要以 root 身份安装（config/privilege 的 run-as 应为 root）。当前 uid=$(id -u)。" > "${LOGFILE}"
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1 && [ ! -x /usr/bin/python3 ]; then
+  echo "未找到 python3（fnOS 系统自带 /usr/bin/python3），无法安装。" > "${LOGFILE}"
+  exit 1
+fi
+exit 0

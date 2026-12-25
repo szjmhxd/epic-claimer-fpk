@@ -1,0 +1,21 @@
+[
+  {
+    "stepTitle": "确认卸载",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "卸载会停止 Epic 免费游戏领取守护进程并移除应用本体，不影响飞牛「Chrome 浏览器」与 Webhook Hub。默认保留配置 / 状态 / 日志，重新安装后可直接继续使用。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_delete_data",
+        "label": "数据处理方式",
+        "initValue": "keep",
+        "options": [
+          { "label": "保留数据（推荐，重新安装后可直接继续使用）", "value": "keep" },
+          { "label": "删除所有应用数据（配置、状态、日志一并清除）", "value": "delete" }
+        ]
+      }
+    ]
+  }
+]

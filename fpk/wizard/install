@@ -1,0 +1,19 @@
+[
+  {
+    "stepTitle": "安装说明",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "本应用<b>不依赖 Docker、不内置浏览器</b>：它通过 CDP 复用飞牛应用中心「Chrome 浏览器」（fygo-browser）里已登录的 Epic 会话，打开官方 0 元结算页点击「下订单 / Place Order」领取 Epic 限免游戏。"
+      },
+      {
+        "type": "tips",
+        "helpText": "使用前请先打开飞牛「Chrome 浏览器」，在窗口内访问 <b>https://www.epicgames.com</b> 登录一次 Epic 账号（保持至少一个标签页不关闭）。装好后应用会立即自检一次：若尚未登录或被安全验证拦截，会通过 Webhook Hub 发出领取失败通知。"
+      },
+      {
+        "type": "tips",
+        "helpText": "失败通知配置：在数据目录编辑 <b>epic-claimer.env</b>，把 Webhook Hub 会话的静态接收 URL 填到 <b>WEBHOOK_URL</b>（可用仓库里 <b>scripts/setup_webhook_hub.py</b> 一键创建会话与「Epic 领取失败提醒」任务）。配置与日志位置：<b>/var/apps/epic-claimer/var/</b>（配置 epic-claimer.env、状态 state.json、日志 logs/claimer.log）。"
+      }
+    ]
+  }
+]

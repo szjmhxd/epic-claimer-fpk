@@ -1,0 +1,133 @@
+#!/bin/bash
+# Epic 免费游戏领取（epic-claimer）—— 飞牛 fnOS 生命周期脚本
+# 约定：start/stop 成功返回 0；status 运行中返回 0，未运行返回 3。
+set -u
+APP_DIR="${TRIM_APPDEST:-/var/apps/epic-claimer/target}"
+DATA_DIR="${TRIM_PKGVAR:-/var/apps/epic-claimer/var}"
+LOG_DIR="${DATA_DIR}/logs"
+LOG_FILE="${LOG_DIR}/claimer.log"
+LIFECYCLE_LOG="${LOG_DIR}/lifecycle.log"
+PID_FILE="${DATA_DIR}/claimer.pid"
+ENV_FILE="${DATA_DIR}/epic-claimer.env"
+LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
+SCRIPT="${APP_DIR}/epic-claimer.py"
+mkdir -p "${LOG_DIR}" 2>/dev/null
+
+log() {
+  printf '[%s] %s\n' "$(date '+%F %T')" "$*" >> "${LIFECYCLE_LOG}" 2>/dev/null
+}
+
+report_failure() {
+  {
+    echo "$1"
+    echo ""
+    echo "--- 诊断信息 ---"
+    echo "应用目录: ${APP_DIR}"
+    echo "数据目录: ${DATA_DIR}"
+    echo "系统架构: $(uname -m)"
+    echo ""
+    echo "--- 最近领取日志（${LOG_FILE}）---"
+    tail -n 40 "${LOG_FILE}" 2>/dev/null || echo "（暂无日志）"
+    echo ""
+    echo "--- 最近生命周期日志（${LIFECYCLE_LOG}）---"
+    tail -n 20 "${LIFECYCLE_LOG}" 2>/dev/null || echo "（暂无日志）"
+  } > "${LOGFILE}"
+}
+
+is_running() {
+  [ -f "${PID_FILE}" ] || return 1
+  local pid
+  pid=$(tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null)
+  [ -n "${pid}" ] || return 1
+  kill -0 "${pid}" 2>/dev/null || return 1
+  # 防止 PID 复用误判：cmdline 里必须包含本应用脚本名
+  tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q 'epic-claimer.py' || return 1
+  return 0
+}
+
+start_app() {
+  if is_running; then
+    log "already running (pid $(cat "${PID_FILE}"))"
+    return 0
+  fi
+  local py
+  py="$(command -v python3 2>/dev/null || true)"
+  if [ -z "${py}" ] && [ -x /usr/bin/python3 ]; then
+    py="/usr/bin/python3"
+  fi
+  if [ -z "${py}" ]; then
+    report_failure "未找到 python3，无法启动 Epic 免费游戏领取（fnOS 系统自带 /usr/bin/python3）。"
+    return 1
+  fi
+  if [ ! -f "${SCRIPT}" ]; then
+    report_failure "应用文件不完整，缺少 ${SCRIPT}，请重新安装。"
+    return 1
+  fi
+  if [ "$(id -u)" != "0" ]; then
+    report_failure "Epic 免费游戏领取需要以 root 身份运行（config/privilege 的 run-as 应为 root）。当前 uid=$(id -u)。"
+    return 1
+  fi
+  if [ ! -f "${ENV_FILE}" ]; then
+    # 兜底：正常情况下 install_callback 已生成默认配置
+    printf '# 详见 README：WEBHOOK_URL 填 Webhook Hub 会话接收 URL（含 Token）\n# WEBHOOK_URL=http://100.100.10.77:8787/hook/epic-claimer/<token>\nRUN_TIMES=09:20,21:20\n' > "${ENV_FILE}" 2>/dev/null || true
+    chmod 600 "${ENV_FILE}" 2>/dev/null || true
+  fi
+  log "starting ${SCRIPT} with ${py} as $(id -un 2>/dev/null || echo '?') (uid $(id -u))"
+  : >> "${LOG_FILE}" 2>/dev/null
+  EPIC_CLAIMER_DATA_DIR="${DATA_DIR}" TZ="${TZ:-Asia/Shanghai}" \
+    nohup "${py}" "${SCRIPT}" --daemon >> "${LOG_FILE}" 2>&1 < /dev/null &
+  echo $! > "${PID_FILE}"
+  local i=0
+  while [ "${i}" -lt 10 ]; do
+    sleep 0.5
+    if is_running; then
+      log "started pid $(cat "${PID_FILE}")"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  rm -f "${PID_FILE}" 2>/dev/null
+  report_failure "Epic 免费游戏领取守护进程启动后立即退出（详见日志，常见原因：数据目录不可写、Python 版本过低）。"
+  return 1
+}
+
+stop_app() {
+  if ! is_running; then
+    rm -f "${PID_FILE}" 2>/dev/null
+    return 0
+  fi
+  local pid
+  pid=$(tr -d '[:space:]' < "${PID_FILE}")
+  log "stopping pid ${pid}"
+  kill -TERM "${pid}" 2>/dev/null
+  local i=0
+  while kill -0 "${pid}" 2>/dev/null && [ "${i}" -lt 20 ]; do
+    sleep 0.5
+    i=$((i + 1))
+  done
+  if kill -0 "${pid}" 2>/dev/null; then
+    kill -KILL "${pid}" 2>/dev/null
+  fi
+  rm -f "${PID_FILE}" 2>/dev/null
+  log "stopped"
+  return 0
+}
+
+case "${1:-}" in
+  start)
+    start_app || exit 1
+    ;;
+  stop)
+    stop_app || exit 1
+    ;;
+  status)
+    if is_running; then
+      exit 0
+    else
+      exit 3
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
