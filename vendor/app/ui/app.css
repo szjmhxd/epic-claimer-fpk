@@ -725,7 +725,8 @@ a { color: var(--accent-text); }
 .test-row .field { flex: 1 1 160px; min-width: 0; }
 /* ---------- 运行日志头部 / 失败截图与诊断文件 ---------- */
 .list-section-header.row-between { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
-.list-section-header.row-between .btn { min-height: 32px; padding: 0 var(--space-3); font-size: var(--text-footnote); }
+.list-section-header.row-between > span:first-child { min-width: 0; }
+.list-section-header.row-between .btn { min-height: 32px; padding: 0 var(--space-3); font-size: var(--text-footnote); white-space: nowrap; flex-shrink: 0; }
 .debug-list .debug-item { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--separator); }
 .debug-list .debug-item:last-child { border-bottom: 0; }
 .debug-thumb-link { flex-shrink: 0; display: block; width: 96px; height: 60px; border-radius: var(--radius-sm); overflow: hidden; background: var(--fill); border: 1px solid var(--separator); }
@@ -752,3 +753,73 @@ a { color: var(--accent-text); }
 .import-status.is-ok { color: var(--accent-text); }
 .import-status.is-bad { color: var(--label); font-weight: 600; }
 .import-status.is-busy { color: var(--label-2); }
+
+/* ---------- 运行轨迹（每步操作 + 截图） ---------- */
+.journal-runs { display: flex; flex-direction: column; gap: var(--space-2); margin: var(--space-2) 0 var(--space-3); }
+.journal-run {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; min-height: 44px;
+  padding: 10px var(--space-4); text-align: left; cursor: pointer;
+  border: 0.5px solid transparent; border-radius: var(--radius-md);
+  background: var(--bg-cell); color: var(--label); font: inherit;
+}
+.journal-run:hover { border-color: var(--separator); }
+.journal-run:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.journal-run.is-active { border-color: var(--accent); }
+.journal-run-top { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
+.journal-run-time { font-size: var(--text-subhead); line-height: 20px; font-weight: 600; }
+.journal-run-sub { font-size: var(--text-footnote); line-height: 18px; color: var(--label-2); }
+.journal-card { padding: 0; overflow: hidden; }
+.journal-detail-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-4); border-bottom: 0.5px solid var(--separator); }
+.journal-detail-head .row-main { flex: 1 1 200px; }
+.journal-steps { padding: var(--space-3) var(--space-4) var(--space-4); display: flex; flex-direction: column; gap: var(--space-4); }
+.journal-step { padding-left: var(--space-3); border-left: 2px solid var(--separator); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.journal-step.is-error { border-left-color: var(--bad-text); }
+.journal-step.is-warn { border-left-color: var(--warn-text); }
+.journal-step-head { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.journal-step-num {
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  width: 24px; height: 24px; border-radius: var(--radius-pill);
+  background: var(--fill-2); font-size: var(--text-caption-1); font-weight: 600;
+}
+.journal-step-title { font-size: var(--text-subhead); line-height: 20px; font-weight: 600; }
+.journal-step-time { font-size: var(--text-caption-1); color: var(--label-2); margin-left: auto; }
+.journal-step-msg { margin: 0; font-size: var(--text-subhead); line-height: 20px; overflow-wrap: anywhere; }
+.journal-click-chip {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: fit-content; max-width: 100%;
+  padding: 6px 10px; border-radius: var(--radius-sm); background: var(--fill-2);
+  font-size: var(--text-footnote); line-height: 18px; color: var(--label);
+}
+.journal-click-target { font-weight: 600; overflow-wrap: anywhere; }
+.journal-url { margin: 0; font: 400 var(--text-caption-1) / 17px var(--font-mono); color: var(--label-2); overflow-wrap: anywhere; }
+.journal-shot-link {
+  display: block; max-width: 440px; border-radius: var(--radius-sm); overflow: hidden;
+  border: 0.5px solid var(--separator); background: var(--fill-2);
+}
+.journal-shot-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.journal-shot { display: block; width: 100%; height: auto; max-height: 300px; object-fit: contain; }
+.journal-detail { font-size: var(--text-footnote); }
+.journal-detail summary { cursor: pointer; color: var(--accent-text); min-height: 32px; display: flex; align-items: center; width: fit-content; }
+.journal-text {
+  margin: var(--space-2) 0 0; padding: var(--space-3); max-height: 220px; overflow: auto;
+  background: var(--fill-2); border-radius: var(--radius-sm);
+  font: 400 var(--text-caption-1) / 18px var(--font-mono); white-space: pre-wrap;
+  word-break: break-word; color: var(--label);
+}
+.journal-error { margin: var(--space-3) var(--space-4) 0; padding: var(--space-3); border-radius: var(--radius-sm); background: var(--fill-2); color: var(--bad-text); font-size: var(--text-subhead); line-height: 20px; }
+.journal-no-steps { margin: var(--space-4); }
+
+/* ---------- Agent API 高权限密钥 ---------- */
+.agent-key-plain { border: 0.5px solid var(--accent); }
+.agent-key-plain-title { margin: 0; font-size: var(--text-subhead); line-height: 20px; font-weight: 600; color: var(--label); }
+.agent-key-code {
+  display: block; width: 100%; padding: var(--space-3); border-radius: var(--radius-sm);
+  font-size: var(--text-footnote); line-height: 19px; white-space: normal; word-break: break-all;
+  -webkit-user-select: all; user-select: all;
+}
+.agent-key-error { margin: 0; color: var(--bad-text); font-size: var(--text-footnote); line-height: 18px; font-weight: 600; }
+.agent-key-row { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; padding: var(--space-3) var(--space-4); position: relative; }
+.agent-key-row + .agent-key-row::before {
+  content: ""; position: absolute; top: 0; left: var(--space-4); right: 0;
+  height: 0.5px; background: var(--separator);
+}
+.agent-key-row .row-main { flex: 1 1 200px; }

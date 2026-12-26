@@ -26,17 +26,20 @@ import argparse
 import base64
 import json
 import os
+import re
+import shutil
 import socket
 import struct
 import sys
 import time
 import traceback
+import uuid
 from datetime import datetime, timedelta
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.5.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -222,6 +225,8 @@ DEFAULTS = {
     "WEB_HOST": "127.0.0.1",                 # 仅 WEB_TCP=1 时生效
     "WEB_PORT": "",                          # 仅 WEB_TCP=1 时生效，留空则用 TRIM_SERVICE_PORT 或 39393
     "WEB_SOCKETS": "",                       # fnOS 桌面网关 unix socket 路径（冒号分隔），留空自动用 app 目录与 var 目录
+    "AGENT_API_HOST": "0.0.0.0",             # Agent 监控 API 监听地址（创建有效 Key 后才开始监听）
+    "AGENT_API_PORT": "8640",                # Agent 监控 API 监听端口（避开 32768–60999 临时端口段）
 }
 
 
@@ -1094,7 +1099,7 @@ def make_result(game, status, reason_cn="", detail="", snippet=""):
     }
 
 
-def _wait_for_button(page, cfg, log):
+def _wait_for_button(page, cfg, log, journal=None):
     """在结算页等待「下订单 / Place Order」等主按钮可点击；返回 (btn, snap, flags)。
 
     部分结算页会先显示未勾选的同意条款复选框，勾选后下单按钮才从 disabled 变为可用，
@@ -1105,6 +1110,7 @@ def _wait_for_button(page, cfg, log):
     snap = page.snapshot()
     checked = False
     disabled_seen = ""
+    disabled_logged = False
     while True:
         flags = page_flags(snap)
         if flags["not_logged_in"] or flags["security_check"] or flags["already_owned"] or flags["unavailable"]:
@@ -1112,7 +1118,10 @@ def _wait_for_button(page, cfg, log):
         if not checked:
             cb = page.find_unchecked_checkbox()
             if cb.get("ok"):
-                page.click_at(cb["x"], cb["y"])
+                if journal:
+                    journal.click(page, "toggle_agree", "同意条款复选框", cb["x"], cb["y"])
+                else:
+                    page.click_at(cb["x"], cb["y"])
                 checked = True
                 log("  已勾选结算页同意条款复选框")
                 time.sleep(0.5)
@@ -1126,6 +1135,10 @@ def _wait_for_button(page, cfg, log):
             return btn, snap, flags
         if btn.get("ok"):
             disabled_seen = btn.get("text") or "下单按钮"
+            if journal and not disabled_logged:
+                disabled_logged = True
+                journal.step("button_disabled", f"找到按钮「{disabled_seen}」但仍是 disabled，继续等待其可用（坐标 {round(btn.get('x') or 0)}, {round(btn.get('y') or 0)}）",
+                             page=page, screenshot=True, snap=snap, click={"x": btn.get("x"), "y": btn.get("y"), "text": disabled_seen})
         if time.time() >= deadline:
             if disabled_seen:
                 flags["disabled_button"] = disabled_seen
@@ -1137,18 +1150,31 @@ def _wait_for_button(page, cfg, log):
             pass
 
 
-def _wait_for_order_result(page, cfg, log, btn):
+def _wait_for_order_result(page, cfg, log, btn, journal=None):
     """点击下单后轮询订单结果。返回 (status, reason_cn, detail, snap)。"""
     timeout = max(15, cfg.int("CLAIM_TIMEOUT", 75))
     deadline = time.time() + timeout
     clicks = 0
     next_reclick = time.time() + 18
+    polls = 0
+    last_shot = 0.0
+    last_sig = ""
     while True:
         time.sleep(1.5)
         try:
             snap = page.snapshot()
         except Exception as exc:  # noqa: BLE001
             snap = {"href": "", "text": "", "error": str(exc)}
+        polls += 1
+        if journal:
+            sig = ((snap.get("href") or ""), (snap.get("text") or "")[:320])
+            now = time.time()
+            # 首次轮询、页面内容变化或每 6 秒记录一次（带截图），避免 75 秒轮询写爆磁盘
+            if polls == 1 or sig != last_sig or now - last_shot >= 6:
+                journal.step("order_poll", f"点击后等待订单结果（第 {polls} 次轮询，{round(now - deadline + timeout, 1)}s）：{truncate(snap.get('href') or '', 160)}",
+                             page=page, screenshot=True, snap=snap, detail=(snap.get("text") or "")[:500])
+                last_shot = now
+                last_sig = sig
         flags = page_flags(snap)
         err = page.error_text()
         if flags["success"] and not err:
@@ -1169,27 +1195,51 @@ def _wait_for_order_result(page, cfg, log, btn):
         if time.time() >= next_reclick and clicks < 2:
             coords = page.find_clickable(ORDER_BUTTON_LABELS)
             if coords.get("ok") and not err:
-                page.click_at(coords["x"], coords["y"])
+                attempt = clicks + 2
+                if journal:
+                    journal.click(page, "click_order_retry", coords.get("text") or btn.get("text") or "下单按钮",
+                                  coords["x"], coords["y"],
+                                  message=f"页面仍显示下单按钮，重新点击第 {attempt} 次（坐标 {round(coords['x'])}, {round(coords['y'])}）")
+                else:
+                    page.click_at(coords["x"], coords["y"])
                 clicks += 1
                 next_reclick = time.time() + 20
-                log(f"  页面仍显示下单按钮，已重新点击（第 {clicks + 1} 次）")
+                last_shot = time.time()
+                log(f"  页面仍显示下单按钮，已重新点击（第 {attempt} 次）")
+            else:
+                if journal:
+                    journal.step("reclick_skipped", f"准备第 {clicks + 2} 次重点击，但页面上已找不到可点击的下单按钮（ok={coords.get('ok')}, disabled={coords.get('disabled')}, err={bool(err)}）",
+                                 page=page, screenshot=True, snap=snap, level="warn")
+                next_reclick = time.time() + 20
 
 
-def claim_one(page, game, cfg, log, dry_run=False, debug_dir=None):
+def claim_one(page, game, cfg, log, dry_run=False, debug_dir=None, journal=None):
     url = purchase_url(game)
     log(f"→ 处理《{game['title']}》（免费至 {game.get('end', '?')}）")
+    if journal:
+        journal.step("claim_start", f"处理《{game['title']}》（offer_id={game.get('offer_id')}）")
     page.goto("about:blank", timeout=10)
     page.goto(url, timeout=max(10, cfg.int("PAGE_TIMEOUT", 45)))
-    btn, snap, flags = _wait_for_button(page, cfg, log)
+    if journal:
+        journal.step("open_checkout", f"已打开结算页：{url}", page=page, screenshot=True)
+    btn, snap, flags = _wait_for_button(page, cfg, log, journal=journal)
     if flags.get("not_logged_in"):
+        if journal:
+            journal.step("result", "结果：failed — 未登录 Epic 账号", page=page, screenshot=True, snap=snap, level="error", detail="结算页跳转到登录页；请先在 Chrome 浏览器登录 epicgames.com")
         res = make_result(game, "failed", "未登录 Epic 账号", "结算页跳转到登录页；请先在 Chrome 浏览器登录 epicgames.com", snap.get("text"))
         return _attach_debug(res, _dump_debug(debug_dir, game, snap, suffix="-login", page=page, log=log))
     if flags.get("security_check"):
+        if journal:
+            journal.step("result", "结果：failed — 被安全验证拦截", page=page, screenshot=True, snap=snap, level="error", detail="请在 Chrome 浏览器里打开 store.epicgames.com 看是否出现人机验证")
         res = make_result(game, "failed", "被安全验证拦截", "请在 Chrome 浏览器里打开 store.epicgames.com 看是否出现人机验证", snap.get("text"))
         return _attach_debug(res, _dump_debug(debug_dir, game, snap, suffix="-security", page=page, log=log))
     if flags.get("already_owned"):
+        if journal:
+            journal.step("result", "结果：already_owned — 已在库中", page=page, snap=snap)
         return make_result(game, "already_owned", "已在库中", "", "")
     if flags.get("unavailable"):
+        if journal:
+            journal.step("result", "结果：unavailable_region — 当前账号所在地区不可领取", page=page, screenshot=True, snap=snap, level="warn")
         return make_result(game, "unavailable_region", "当前账号所在地区不可领取", "", snap.get("text"))
     if not btn:
         if flags.get("disabled_button"):
@@ -1199,22 +1249,41 @@ def claim_one(page, game, cfg, log, dry_run=False, debug_dir=None):
         else:
             res = make_result(game, "failed", "结算页未找到下单/获取按钮",
                               f"页面可能改版或被拦截（{snap.get('href') or '空页面'}）", snap.get("text"))
+        if journal:
+            journal.step("result", f"结果：failed — {res['reason']}", page=page, screenshot=True, snap=snap, level="error", detail=res["detail"])
         return _attach_debug(res, _dump_debug(debug_dir, game, snap, suffix="-fail", page=page, log=log))
+
+    if journal:
+        journal.step("button_ready", f"下单按钮可点击：「{btn.get('text')}」坐标 ({round(btn.get('x', 0))}, {round(btn.get('y', 0))})",
+                     page=page, screenshot=True, snap=snap, click={"x": btn.get("x"), "y": btn.get("y"), "text": btn.get("text")})
 
     # 有同意条款勾选框时先勾选（没有就跳过）
     cb = page.find_unchecked_checkbox()
     if cb.get("ok"):
-        page.click_at(cb["x"], cb["y"])
+        if journal:
+            journal.click(page, "toggle_agree", "同意条款复选框", cb["x"], cb["y"])
+        else:
+            page.click_at(cb["x"], cb["y"])
         time.sleep(0.4)
 
     if dry_run:
+        if journal:
+            journal.step("dry_run", f"dry-run：已定位下单按钮「{btn.get('text')}」，不实际点击", page=page, snap=snap)
         log(f"  [dry-run] 找到按钮「{btn.get('text')}」，不实际点击")
         return make_result(game, "dry_run", "dry-run：已定位下单按钮，未点击", f"按钮: {btn.get('text')}")
 
     log(f"  点击按钮「{btn.get('text')}」…")
-    page.click_at(btn["x"], btn["y"])
-    status, reason, detail, snap2 = _wait_for_order_result(page, cfg, log, btn)
+    if journal:
+        journal.click(page, "click_order", btn.get("text") or "下单按钮", btn["x"], btn["y"],
+                      message=f"命中下单按钮「{btn.get('text')}」，点击坐标 ({round(btn['x'])}, {round(btn['y'])})")
+    else:
+        page.click_at(btn["x"], btn["y"])
+    status, reason, detail, snap2 = _wait_for_order_result(page, cfg, log, btn, journal=journal)
     dbg = _dump_debug(debug_dir, game, snap2, suffix="-fail", page=page, log=log) if status == "failed" else None
+    if journal:
+        journal.step("result", f"结果：{status} {reason} {('— ' + detail) if detail else ''}", page=page, screenshot=True, snap=snap2,
+                     level="error" if status == "failed" else "info",
+                     detail=((snap2 or {}).get("text") or "")[:800] if status == "failed" else (detail or None))
     log(f"  结果: {status} {reason} {('— ' + detail) if detail else ''}")
     res = make_result(game, status, reason, detail, (snap2 or {}).get("text") if status == "failed" else "")
     return _attach_debug(res, dbg) if status == "failed" else res
@@ -1286,6 +1355,238 @@ def _attach_debug(res, dbg):
     if dbg.get("screenshot"):
         res["debug_screenshot"] = dbg["screenshot"]
     return res
+
+
+# ---------------------------------------------------------------------------
+# 运行轨迹（每步操作 + 点击位置 + 截图，供界面与 Agent API 实时查看）
+# ---------------------------------------------------------------------------
+JOURNAL_KEEP_RUNS = 30
+JOURNAL_MAX_SHOTS = 40
+
+
+def _safe_run_id(run_id):
+    return bool(re.fullmatch(r"[0-9A-Za-z_-]{4,64}", str(run_id or "")))
+
+
+class Journal:
+    """一次运行的步骤日志：写入 <data_dir>/journal/<run_id>/journal.json 与步骤截图 PNG。"""
+
+    def __init__(self, root, log=None, trigger="", dry_run=False, check_only=False,
+                 keep=JOURNAL_KEEP_RUNS, max_shots=JOURNAL_MAX_SHOTS):
+        self.root = os.path.abspath(root)
+        self.log = log
+        self.keep = keep
+        self.max_shots = max_shots
+        self.shots = 0
+        self.finished = False
+        self.run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
+        self.dir = os.path.join(self.root, self.run_id)
+        os.makedirs(self.dir, exist_ok=True)
+        self.started_ts = time.time()
+        self.data = {
+            "id": self.run_id,
+            "version": 1,
+            "app_version": APP_VERSION,
+            "started_at": iso_local(),
+            "finished_at": None,
+            "trigger": trigger or "",
+            "dry_run": bool(dry_run),
+            "check_only": bool(check_only),
+            "status": "running",
+            "steps": [],
+            "screenshots": 0,
+            "summary": {},
+            "error": "",
+        }
+        self._save()
+        self._prune()
+
+    def _save(self):
+        target = os.path.join(self.dir, "journal.json")
+        tmp = target + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(self.data, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, target)
+        except OSError:
+            pass
+
+    def _prune(self):
+        try:
+            dirs = [d for d in os.listdir(self.root)
+                    if os.path.isdir(os.path.join(self.root, d)) and _safe_run_id(d)]
+            dirs.sort(reverse=True)
+            for name in dirs[self.keep:]:
+                shutil.rmtree(os.path.join(self.root, name), ignore_errors=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _slug(text):
+        s = re.sub(r"[^0-9A-Za-z_-]+", "-", str(text or "step")).strip("-").lower()
+        return (s or "step")[:32]
+
+    def step(self, action, message="", page=None, screenshot=False, click=None,
+             level="info", snap=None, detail=None):
+        """记录一步操作；page 不为空时附加当前 URL/标题，screenshot=True 时保存当前页面 PNG。"""
+        n = len(self.data["steps"]) + 1
+        entry = {
+            "n": n,
+            "time": iso_local(),
+            "t": round(time.time() - self.started_ts, 2),
+            "action": action,
+            "message": truncate(str(message or ""), 600),
+            "level": level,
+        }
+        if click:
+            try:
+                cx, cy = round(float(click.get("x", 0)), 1), round(float(click.get("y", 0)), 1)
+            except (TypeError, ValueError):
+                cx, cy = 0, 0
+            entry["click"] = {"x": cx, "y": cy, "text": truncate(str(click.get("text") or ""), 80)}
+        if page is not None:
+            if snap is None:
+                try:
+                    snap = page.snapshot()
+                except Exception as exc:  # noqa: BLE001
+                    snap = {"href": "", "title": "", "text": "", "error": str(exc)}
+            if detail is None:
+                detail = None
+        if snap:
+            entry["url"] = truncate(snap.get("href") or "", 500)
+            entry["title"] = truncate(snap.get("title") or "", 160)
+            txt = snap.get("text") or ""
+            entry["text_len"] = len(txt)
+            if detail is None and (level in ("warn", "error") or action in ("result", "timeout", "error")):
+                detail = txt[:800]
+        if detail is not None:
+            entry["detail"] = truncate(str(detail), 800)
+        if screenshot and page is not None and self.shots < self.max_shots:
+            fname = f"{n:02d}-{self._slug(action)}.png"
+            try:
+                saved = page.screenshot(os.path.join(self.dir, fname))
+            except Exception:  # noqa: BLE001
+                saved = None
+            if saved:
+                entry["screenshot"] = fname
+                self.shots += 1
+                self.data["screenshots"] = self.shots
+        self.data["steps"].append(entry)
+        self._save()
+        if self.log:
+            lv = "WARN" if level == "warn" else ("ERROR" if level == "error" else "INFO")
+            try:
+                self.log(f"[轨迹 {self.run_id}] {action}: {message}", lv)
+            except Exception:  # noqa: BLE001
+                pass
+        return entry
+
+    def click(self, page, action, target, x, y, message=None, after=True):
+        """记录并执行一次坐标点击：先截点击前画面（带坐标/目标文案），点击后再截一张。"""
+        msg = message or f"点击「{target}」坐标 ({round(float(x))}, {round(float(y))})"
+        self.step(action, msg, page=page, screenshot=True, click={"x": x, "y": y, "text": target})
+        page.click_at(x, y)
+        time.sleep(0.35)
+        if after:
+            return self.step(action + "_after", f"点击「{target}」后页面", page=page, screenshot=True)
+        return None
+
+    def finish(self, status, summary=None, error=""):
+        if self.finished:
+            return
+        self.finished = True
+        now = time.time()
+        self.data["finished_at"] = iso_local()
+        self.data["status"] = status
+        self.data["error"] = truncate(str(error or ""), 500)
+        self.data["summary"] = summary or {}
+        self.data["duration_s"] = round(now - self.started_ts, 1)
+        self._save()
+
+
+def journal_root(cfg):
+    return os.path.join(cfg.data_dir, "journal")
+
+
+def list_journal_runs(root, limit=30):
+    """列出最近的运行轨迹摘要（新的在前）。"""
+    out = []
+    if not os.path.isdir(root):
+        return out
+    try:
+        names = sorted((d for d in os.listdir(root)
+                        if os.path.isdir(os.path.join(root, d)) and _safe_run_id(d)), reverse=True)
+    except OSError:
+        return out
+    for name in names:
+        p = os.path.join(root, name, "journal.json")
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        steps = data.get("steps") or []
+        out.append({
+            "id": data.get("id") or name,
+            "started_at": data.get("started_at") or "",
+            "finished_at": data.get("finished_at") or "",
+            "status": data.get("status") or "",
+            "trigger": data.get("trigger") or "",
+            "dry_run": bool(data.get("dry_run")),
+            "step_count": len(steps),
+            "screenshot_count": sum(1 for x in steps if x.get("screenshot")),
+            "duration_s": data.get("duration_s"),
+            "summary": data.get("summary") or {},
+            "error": data.get("error") or "",
+            "running": data.get("status") == "running",
+        })
+        if len(out) >= max(1, int(limit or 30)):
+            break
+    return out
+
+
+def load_journal(root, run_id):
+    """读取某次运行的完整轨迹（含步骤与截图文件名）；不存在返回 None。"""
+    if not _safe_run_id(run_id):
+        return None
+    p = os.path.join(root, run_id, "journal.json")
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, encoding="utf-8") as fh:
+            data = json.load(fh)
+        data["id"] = data.get("id") or run_id
+        return data
+    except (OSError, ValueError):
+        return None
+
+
+def journal_file_path(root, run_id, name):
+    """安全解析轨迹目录里的文件路径，返回 (full_path, content_type) 或 None。"""
+    if not _safe_run_id(run_id):
+        return None
+    base = os.path.basename(str(name or ""))
+    if not base or base != str(name) or base in (".", ".."):
+        return None
+    ext = os.path.splitext(base)[1].lower()
+    ctype = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+             ".json": "application/json; charset=utf-8", ".txt": "text/plain; charset=utf-8"}.get(ext)
+    if not ctype:
+        return None
+    full = os.path.realpath(os.path.join(root, run_id, base))
+    run_dir = os.path.realpath(os.path.join(root, run_id))
+    if not full.startswith(run_dir + os.sep) or not os.path.isfile(full):
+        return None
+    return full, ctype
+
+
+def _attach_journal_to_last_run(state, journal):
+    if journal is None:
+        return
+    if isinstance(state.data.get("last_run"), dict):
+        state.data["last_run"]["journal_id"] = journal.run_id
 
 
 # ---------------------------------------------------------------------------
@@ -1797,22 +2098,52 @@ def maybe_send_heartbeat(cfg, state, log, runner=None, force=False):
 # ---------------------------------------------------------------------------
 # 单次运行
 # ---------------------------------------------------------------------------
-def run_once(cfg, state, log, dry_run=False, check_only=False):
+def run_once(cfg, state, log, dry_run=False, check_only=False, trigger=""):
+    """单次运行入口：创建运行轨迹（Journal），异常时也能在 finally 中收尾。"""
+    journal = None
+    try:
+        journal = Journal(journal_root(cfg), log=log, trigger=trigger or ("cli" if not check_only else "check"),
+                          dry_run=dry_run, check_only=check_only)
+    except Exception as exc:  # noqa: BLE001
+        log(f"初始化运行轨迹失败（继续执行）: {exc}", "WARN")
+        journal = None
+    try:
+        return _run_once_inner(cfg, state, log, dry_run=dry_run, check_only=check_only, journal=journal)
+    finally:
+        if journal is not None:
+            if not journal.finished:
+                journal.finish("error", error="运行提前结束（未正常收尾）")
+            lr = state.data.get("last_run")
+            if isinstance(lr, dict) and lr.get("journal_id") != journal.run_id:
+                lr["journal_id"] = journal.run_id
+                try:
+                    state.save()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=None):
     started = time.time()
     now = now_local()
     log_hint = os.path.join(cfg.data_dir, "logs")
     log(f"===== 开始检查 Epic 免费游戏（{now.strftime('%Y-%m-%d %H:%M:%S')}）{' [dry-run]' if dry_run else ''} =====")
+    if journal:
+        journal.step("run_start", f"开始检查 Epic 免费游戏（{now.strftime('%Y-%m-%d %H:%M:%S')}）{' [dry-run]' if dry_run else ''}{' [check]' if check_only else ''}")
 
     log_hint = os.path.join(cfg.data_dir, "logs")
     try:
         payload = fetch_free_games(cfg)
     except Exception as exc:  # noqa: BLE001
         log(f"获取 Epic 免费游戏列表失败: {exc}", "ERROR")
+        if journal:
+            journal.step("free_games_error", f"获取 Epic 免费游戏列表失败: {exc}", level="error")
         alert = build_unreachable_payload("epic_api", "Epic 免费游戏列表接口", str(exc), [], {"log_hint": log_hint})
         deliver_notification(cfg, state, alert, log, cooldown_key="epic_api")
         state.data["last_run"] = {"time": iso_local(now), "status": "api_error", "error": str(exc), "duration_s": round(time.time() - started, 1)}
         state.data["next_retry_ts"] = time.time() + max(5, cfg.int("RETRY_COOLDOWN_MIN", 180)) * 60
         state.save()
+        if journal:
+            journal.finish("api_error", error=str(exc))
         return 1
 
     games = parse_free_games(payload, now)
@@ -1821,6 +2152,9 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
     log(f"当前免费 {len(current)} 个" + (": " + "、".join(g["title"] for g in current) if current else "（暂无）"))
     if upcoming:
         log("即将免费: " + "、".join(f"{g['title']}（{g['start']} 起）" for g in upcoming[:5]))
+    if journal:
+        journal.step("free_games", f"当前免费 {len(current)} 个" + (": " + "、".join(g["title"] for g in current) if current else "（暂无）")
+                     + (f"；即将免费: " + "、".join(g["title"] for g in upcoming[:5]) if upcoming else ""))
 
     state.data["last_offers"] = {"time": iso_local(now), "current": current, "upcoming": upcoming}
 
@@ -1829,12 +2163,16 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
         state.data["last_run"] = {"time": iso_local(now), "status": "no_free_games", "duration_s": round(time.time() - started, 1)}
         state.data["next_retry_ts"] = 0
         state.save()
+        if journal:
+            journal.finish("no_free_games", summary={"current": 0})
         return 0
 
     pending = [g for g in current if not state.is_done(g)]
     done_already = [g for g in current if state.is_done(g)]
     if done_already:
         log("本地记录已完成（跳过）: " + "、".join(g["title"] for g in done_already))
+        if journal:
+            journal.step("skip_done", "本地记录已完成（跳过）: " + "、".join(g["title"] for g in done_already))
 
     results, failures = [], []
 
@@ -1843,6 +2181,8 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
         state.data["last_run"] = {"time": iso_local(now), "status": "all_done", "duration_s": round(time.time() - started, 1)}
         state.data["next_retry_ts"] = 0
         state.save()
+        if journal:
+            journal.finish("all_done", summary={"current": len(current), "pending": 0})
         return 0
 
     # ---- CDP / 浏览器 ----
@@ -1850,11 +2190,17 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
         ver = cdp_version()
         browser_name = ver.get("Browser") or "未知"
         log(f"CDP 已连通: {cdp_base()}（{browser_name}）")
+        if journal:
+            journal.step("cdp_connected", f"CDP 已连通: {cdp_base()}（{browser_name}）")
     except Exception as exc:  # noqa: BLE001
         log(f"无法连接 Chrome 浏览器 CDP（{cdp_base()}）: {exc}", "ERROR")
+        if journal:
+            journal.step("cdp_error", f"无法连接 Chrome 浏览器 CDP（{cdp_base()}）: {exc}", level="error")
         failures = [dict(make_result(g, "failed", "Chrome 浏览器 CDP 不可达", f"请确认飞牛「Chrome 浏览器」应用已安装并在运行（{exc}）")) for g in pending]
         if check_only:
             log("检查结果：CDP 不可达（--check 只做诊断，不记录状态、不发通知）")
+            if journal:
+                journal.finish("browser_unreachable", error=str(exc))
             return 1
         for g, f in zip(pending, failures):
             state.record(g, f, now)
@@ -1862,6 +2208,8 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
             "chrome_cdp", "飞牛「Chrome 浏览器」CDP", f"{cdp_base()}：{exc}", pending, {"log_hint": log_hint}
         )
         _finish_run(cfg, state, log, started, results, failures, "browser_unreachable", alert=alert)
+        if journal:
+            journal.finish("browser_unreachable", summary={"failures": len(failures)}, error=str(exc))
         return 1
 
     debug_dir = os.path.join(cfg.data_dir, "debug")
@@ -1870,8 +2218,13 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
     try:
         tab = cdp_new_tab("about:blank")
         page = Page(tab, log)
+        if journal:
+            journal.step("browser_tab", f"已通过 CDP 创建新标签页（about:blank）并连接")
         login_state, login_detail = check_login(page, cfg, log)
         log(f"Epic 登录态: {login_state}（{login_detail}）")
+        if journal:
+            journal.step("login_check", f"Epic 登录态: {login_state}（{login_detail}）", page=page,
+                         screenshot=True, level="warn" if login_state != "logged_in" else "info")
         if check_only and not pending:
             pass
         if login_state != "logged_in":
@@ -1884,6 +2237,8 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
                 log(f"检查结果：CDP 可用，但 Epic 登录态异常 —— {reason}（{login_detail}）；--check 只做诊断，不记录状态、不发通知")
                 _dump_debug(debug_dir, {"offer_id": login_state, "title": "登录态异常：" + reason},
                             page.snapshot() if page else {}, suffix="-login", page=page, log=log)
+                if journal:
+                    journal.finish("login_" + login_state, error=reason)
                 return 1
             # 登录丢失 / 安全验证时保存现场截图与页面文本，方便后续优化
             try:
@@ -1903,21 +2258,27 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
                 state.record(g, f, now)
             alert = build_login_lost_payload(login_state, login_detail, pending, {"log_hint": log_hint})
             _finish_run(cfg, state, log, started, results, failures, login_state, alert=alert)
+            if journal:
+                journal.finish(login_state, summary={"failures": len(failures)}, error=reason)
             return 1
 
         if check_only:
             log("检查完成：CDP 可用、Epic 已登录、" + str(len(pending)) + " 个免费游戏待领取（--check 不实际领取）")
             state.data["last_run"] = {"time": iso_local(now), "status": "check_ok", "pending": len(pending), "duration_s": round(time.time() - started, 1)}
             state.save()
+            if journal:
+                journal.finish("check_ok", summary={"pending": len(pending), "current": len(current)})
             return 0
 
         limit = max(0, cfg.int("MAX_CLAIMS_PER_RUN", 0))
         todo = pending[:limit] if limit else pending
         for g in todo:
             try:
-                res = claim_one(page, g, cfg, log, dry_run=dry_run, debug_dir=debug_dir)
+                res = claim_one(page, g, cfg, log, dry_run=dry_run, debug_dir=debug_dir, journal=journal)
             except Exception as exc:  # noqa: BLE001
                 log(f"领取《{g['title']}》异常: {exc}", "ERROR")
+                if journal:
+                    journal.step("claim_error", f"领取《{g['title']}》异常: {exc}", page=page, screenshot=True, level="error")
                 res = make_result(g, "failed", "脚本异常", str(exc))
             results.append(res)
             state.record(g, res, now)
@@ -1926,6 +2287,8 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
             state.save()
     except Exception as exc:  # noqa: BLE001
         log(f"领取流程异常: {exc}\n{traceback.format_exc()}", "ERROR")
+        if journal:
+            journal.step("flow_error", f"领取流程异常: {exc}", page=page, screenshot=True, level="error")
         try:
             if page is not None:
                 _dump_debug(debug_dir, {"offer_id": "exception", "title": "领取流程异常"}, page.snapshot(),
@@ -1945,6 +2308,12 @@ def run_once(cfg, state, log, dry_run=False, check_only=False):
         cdp_close_tab(tab.get("id") if tab else None, log)
 
     _finish_run(cfg, state, log, started, results, failures, "ok")
+    if journal:
+        journal.finish("failed" if failures else "ok", summary={
+            "current": len(current),
+            "results": [{k: r.get(k) for k in ("offer_id", "title", "status", "reason")} for r in results],
+            "failures": len(failures),
+        })
     return 1 if failures else 0
 
 
@@ -2056,7 +2425,7 @@ def daemon_loop(cfg, log, runner=None):
                 log(f"触发领取（{reason_cn}）")
                 runner.running = True
                 try:
-                    rc = run_once(cfg, state, log, dry_run=trigger.get("dry_run") or cfg.bool("DRY_RUN"))
+                    rc = run_once(cfg, state, log, dry_run=trigger.get("dry_run") or cfg.bool("DRY_RUN"), trigger=trigger.get("type") or "auto")
                 finally:
                     runner.running = False
                 state = State.load(state_path)
@@ -2193,7 +2562,7 @@ def main(argv=None):
     if args.check or args.once:
         state = State.load(state_path)
         dry = args.dry_run or cfg.bool("DRY_RUN")
-        rc = run_once(cfg, state, log, dry_run=dry, check_only=args.check)
+        rc = run_once(cfg, state, log, dry_run=dry, check_only=args.check, trigger="check" if args.check else "cli")
         if args.once and not args.check:
             state = State.load(state_path)
             state.data["next_run_ts"] = compute_next_scheduled(now_local(), cfg.run_times())

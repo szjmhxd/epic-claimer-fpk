@@ -1,6 +1,6 @@
 # Epic 免费游戏领取（epic-claimer）for 飞牛 fnOS
 
-原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（与「摄像头回放台」「飞牛小管家」一样接入**飞牛统一网关**：只走 Unix Socket，**不监听任何 TCP 端口、不需要访问令牌**，登录态由飞牛统一校验；桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面打开」可在浏览器新标签页独立打开），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
+原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（与「摄像头回放台」「飞牛小管家」一样接入**飞牛统一网关**：管理界面只走 Unix Socket、**不监听页面 TCP 端口、不需要访问令牌**，登录态由飞牛统一校验；桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面打开」可在浏览器新标签页独立打开），新增每次运行的**步骤轨迹日志与逐步截图**，以及可选的 **Agent API 临时高权限 Key**（仅存在有效 Key 时监听 `8640` 端口，供 Agent 实时监控状态、轨迹、截图并触发领取），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
 
 > 核心思路：Epic 公开的免费游戏接口拿列表 → 通过 CDP 复用飞牛应用中心「Chrome 浏览器」（fygo-browser）里**已登录的 Epic 会话** → 打开官方 0 元结算页点击「下订单 / Place Order」→ 轮询订单结果 → 失败写日志并发 Webhook Hub 通知。
 
@@ -10,7 +10,7 @@
 
 **接入方式（为什么不用端口、不用令牌、也不用改 `WEB_HOST`）**
 
-- 与 `xiaomi-camera-viewer` v1.8.0+ 相同：守护进程只监听飞牛统一网关使用的 Unix Socket（`/var/apps/epic-claimer/target/app.sock` 与 `/var/apps/epic-claimer/var/app.sock`），**默认不监听任何 TCP 端口**（manifest 里也没有 `service_port`），不会与任何服务抢端口。
+- 与 `xiaomi-camera-viewer` v1.8.0+ 相同：管理界面只监听飞牛统一网关使用的 Unix Socket（`/var/apps/epic-claimer/target/app.sock` 与 `/var/apps/epic-claimer/var/app.sock`），**默认不监听页面 TCP 端口**（manifest 里也没有 `service_port`），不会与任何服务抢端口。只有你在设置页生成有效 Agent API Key 后，才会额外监听 `AGENT_API_HOST:AGENT_API_PORT`（默认 `0.0.0.0:8640`），吊销全部 Key 后立即停止监听。
 - 桌面图标（`fpk/ui/config` 里的 `type: iframe` + `gatewayPrefix: /app/epic-claimer` + `gatewaySocket: app.sock`）和「独立页面打开」新标签页都走飞牛网关；**登录态由飞牛统一校验**，应用自身没有访问令牌、没有令牌文件，也不需要 `trim-web-app.js` 之类的宿主 SDK。
 - 网关地址没有尾斜杠（`/app/epic-claimer`）时，服务端会向 `index.html` 注入 `<base href="/app/epic-claimer/">`（启动脚本同时导出 `EPIC_BASE_PATH`，即便网关剥掉前缀也能算对），并把 CSP 的 `base-uri` 设为 `'self'`，保证相对路径的 `app.css` / `app.js` 正常加载——之前 1.2.2 在此处会 404，表现为页面裸样式、按钮无响应。
 - 如果浏览器里没登录飞牛，网关会直接要求先登录飞牛 NAS —— 与其它飞牛应用一致。
@@ -22,8 +22,8 @@
 | --- | --- |
 | **免费** | 当前限免卡片（封面、**是否已领取**、失败原因、**免费时间窗口与剩余倒计时 + 剩余进度条**、在 Epic 查看）、**即将免费**列表、下次自动检查时间与失败重试时间；工具栏 **立即领取**（手动触发守护进程执行并自动刷新结果） |
 | **历史** | **历史免费游戏**（每次检查累计的免费场次，含历史状态，可按名称筛选）与 **本软件领取过的游戏列表**（新领取 / 当时已在库，按领取时间倒序） |
-| **通知** | 统一 / 特殊 Webhook 渠道状态、**四类事件**（领取成功 / 领取失败 / 登录丢失 / 无法访问）的统一开关与特殊渠道开关、**心跳状态**（上次成功、下次时间、次数、失败原因）、按事件**发送测试通知**、上次运行结果（逐游戏状态与失败原因）、**通知记录**（含渠道：统一 / 特殊）、**运行日志**（最近 120 行 + 下载完整 `claimer.log`）、**失败截图与页面快照**（领取失败 / 登录丢失 / 安全验证 / 异常时自动保存的 PNG 截图与 txt，可在线预览、查看原图、下载，自动保留最新 80 个） |
-| **设置** | **Epic 登录态导入**（从 Ego / Chrome 导出的 `epic-cookies.json` 替换飞牛 Chrome 浏览器的 Epic 登录态并自动验证）、在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、**统一 Webhook URL** 与**特殊 Webhook URL**（各自可清除、留空不改）、**事件独立开关**（领取成功 / 领取失败 / 登录丢失 / 无法访问，及登录丢失 / 无法访问是否走特殊渠道）、**心跳开关与间隔**、通知冷却 —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
+| **通知** | 统一 / 特殊 Webhook 渠道状态、**四类事件**（领取成功 / 领取失败 / 登录丢失 / 无法访问）的统一开关与特殊渠道开关、**心跳状态**（上次成功、下次时间、次数、失败原因）、按事件**发送测试通知**、上次运行结果（逐游戏状态与失败原因）、**通知记录**（含渠道：统一 / 特殊）、**运行轨迹与截图**（最近 10 次运行可切换，逐步查看动作 / 耗时 / 消息 / 点击坐标与目标文案 / 页面 URL / 截图缩略图 / 页面文本，可下载 `journal.json`；运行中每 3 秒自动刷新）、**运行日志**（最近 120 行 + 下载完整 `claimer.log`）、**失败截图与页面快照**（领取失败 / 登录丢失 / 安全验证 / 异常时自动保存的 PNG 截图与 txt，可在线预览、查看原图、下载，自动保留最新 80 个） |
+| **设置** | **Epic 登录态导入**（从 Ego / Chrome 导出的 `epic-cookies.json` 替换飞牛 Chrome 浏览器的 Epic 登录态并自动验证）、在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、**统一 Webhook URL** 与**特殊 Webhook URL**（各自可清除、留空不改）、**事件独立开关**（领取成功 / 领取失败 / 登录丢失 / 无法访问，及登录丢失 / 无法访问是否走特殊渠道）、**心跳开关与间隔**、通知冷却、**Agent API 高权限密钥**（生成带有效期的临时 Key、一次性明文复制、查看 / 吊销 Key 与监听状态） —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
 
 | 浅色 · 宽屏 | 深色 · 宽屏 |
 | --- | --- |
@@ -32,6 +32,8 @@
 | ![历史免费记录](docs/screenshots/history-free-desktop-light.png) ![历史领取记录](docs/screenshots/history-claimed-desktop-light.png) | ![通知页](docs/screenshots/notify-desktop-light.png) |
 | **设置页（深色）** | **手机宽度（浅色 / 深色）** |
 | ![设置页](docs/screenshots/settings-desktop-dark.png) | ![手机浅色](docs/screenshots/free-mobile-light.png) ![手机深色](docs/screenshots/history-mobile-dark.png) |
+| **运行轨迹与截图（通知页）** | **Agent API 高权限密钥（设置页）** |
+| ![运行轨迹-浅色](docs/screenshots/journal-desktop-light.png) ![运行轨迹-手机深色](docs/screenshots/journal-mobile-dark.png) | ![Agent Key-深色](docs/screenshots/agent-keys-desktop-dark.png) ![Agent Key-手机浅色](docs/screenshots/agent-keys-mobile-light.png) |
 
 ## 功能特性
 
@@ -41,6 +43,8 @@
 - **免费列表纯 HTTP**：调用 Epic 公开的 `freeGamesPromotions` 接口，同时给出「当前免费」与「即将免费」。
 - **幂等**：本地 `state.json` 记录每个 offer 的领取状态与场次结束时间，已领过的自动跳过；同一 offer 新一期免费活动会重新尝试。
 - **失败与事件可观测**：失败原因分类（浏览器 CDP 不可达 / 未登录 / 被安全验证拦截 / 结算页未找到下单按钮 / 验证码 / 下单超时 / 接口失败 / 脚本异常），失败时把页面**文本快照 + PNG 截图**落到 `debug/`（`*-login.png` / `*-security.png` / `*-fail.png` / `*-exception.png`），界面「通知」页可直接预览与下载，同时把结构化消息发给 Webhook Hub。
+- **运行轨迹与逐步截图**：每次运行（定时 / 手动 / CLI）生成 `journal/<run_id>/journal.json` + 步骤 PNG，记录做了什么、点击坐标与按钮文案、当时页面 URL / 标题 / 文本摘要、截图与失败级别；通知页可切换查看并下载 JSON，Agent API 可实时轮询。自动保留最近 30 次、每次最多 40 张截图。
+- **Agent API（可选，临时高权限 Key）**：在设置页生成 `epk_…` 临时 Key（有效期 1–1440 分钟，默认 60；只存 SHA-256，明文只显示一次，可随时吊销），仅存在有效 Key 时监听 `AGENT_API_HOST:AGENT_API_PORT`（默认 `0.0.0.0:8640`，已避开 32768–60999 临时端口段），吊销最后一个 Key 后立即停止监听；支持读取状态 / 概览 / 运行轨迹与截图 / 日志 / 失败快照 / 脱敏配置 / 通知，以及触发立即领取、测试通知、心跳。管理界面自身仍只走飞牛统一网关 Unix Socket。
 - **多事件通知**：
   - `claim_success`：本轮有新领取成功；
   - `claim_failed`：领取流程失败（未登录 / CDP 不可达这类会优先归到 `login_lost` / `unreachable`，方便单独走特殊渠道）；
@@ -71,7 +75,7 @@ epic-claimer-fpk/
 ├─ fpk/
 │  ├─ manifest                 appname=epic-claimer，platform=all，ctl_stop=true，desktop_uidir=ui（已删 service_port / checkport，不占 TCP 端口）
 │  ├─ config/privilege         run-as: root
-│  ├─ cmd/main                 start / stop / status：拉起 epic-claimer.py --daemon，只走飞牛统一网关 app.sock（不监听 TCP）
+│  ├─ cmd/main                 start / stop / status：拉起 epic-claimer.py --daemon，管理界面只走飞牛统一网关 app.sock（Agent API 仅在有有效 Key 时监听 8640）
 │  ├─ cmd/install_init         安装前检查 root / python3
 │  ├─ cmd/install_callback     建目录、生成默认 epic-claimer.env（不覆盖已有）
 │  ├─ cmd/upgrade_init|callback  升级停旧、补权限
@@ -82,6 +86,7 @@ epic-claimer-fpk/
 │  └─ ICON.PNG / ICON_256.PNG
 ├─ vendor/app/epic-claimer.py  领取核心（免费列表 / CDP 页面操作 / 状态 / Webhook 通知 / 守护）
 ├─ vendor/app/epic_claimer_web.py  内嵌 Web 管理界面服务（HTTP API + 静态资源 + unix socket）
+├─ vendor/app/epic_agent_api.py    Agent API 临时 Key 存储与独立 HTTP 监听（仅存在有效 Key 时启动）
 ├─ vendor/app/ui/              管理界面前端（index.html / app.css / app.js / favicon.svg，无外链、无内联脚本）
 ├─ scripts/build-fpk.mjs       零依赖 fpk 打包脚本（Windows 可跑，沿用 fygo-cdp-forward-fpk 模板）
 ├─ scripts/setup_webhook_hub.py  用 Webhook Hub Agent API 一键建会话 + 三条任务（领取结果 / 登录丢失与无法访问 / 心跳监测）
@@ -100,7 +105,7 @@ epic-claimer-fpk/
 
 **安装步骤**
 
-1. 把 `dist/epic-claimer_1.4.0_all.fpk` 拷到 NAS。
+1. 把 `dist/epic-claimer_1.5.0_all.fpk` 拷到 NAS。
 2. fnOS 应用中心 → 手动安装 → 选择该 fpk（从 1.0.0 升级会保留配置与状态；升级向导里会尽量保留原有数据）。
 3. 装完自动启动，桌面会出现 **Epic 免费游戏** 图标（点开即图形界面），并在约 15 秒后进行首次自检：正常会直接领取当前免费游戏；若未登录 / CDP 不通，会按失败原因发 Webhook 通知（未配置 `WEBHOOK_URL` 时只写本地日志）。
 
@@ -146,10 +151,12 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | `MAX_CLAIMS_PER_RUN` | `0` | 单次最多尝试领取几个（0 = 不限） |
 | `COUNTRY` / `LOCALE` | `CN` / `zh-CN` | 免费列表区域与语言 |
 | `DAEMON_START_DELAY_SEC` | `15` | 守护进程启动后首次运行前等待秒数 |
-| `WEB_TCP` | `0` | 默认不监听任何 TCP 端口，只走飞牛统一网关的 `app.sock`；置 `1` 才额外在 `WEB_HOST:WEB_PORT` 上监听（仅供本机/自建反代调试） |
+| `WEB_TCP` | `0` | 管理界面默认不监听 TCP 端口，只走飞牛统一网关的 `app.sock`；置 `1` 才额外在 `WEB_HOST:WEB_PORT` 上监听（仅供本机/自建反代调试） |
 | `WEB_HOST` | `127.0.0.1` | 仅 `WEB_TCP=1` 时生效的 TCP 监听地址 |
 | `WEB_PORT` | 空（`WEB_TCP=1` 时用 `TRIM_SERVICE_PORT` 或 `39393`） | 仅 `WEB_TCP=1` 时生效的 TCP 端口 |
 | `WEB_SOCKETS` | 空 | 管理界面 unix socket 路径（冒号分隔）；留空自动用 `target/app.sock` 与 `var/app.sock` 两处供飞牛统一网关反代 |
+| `AGENT_API_HOST` | `0.0.0.0` | 可选 Agent API 监听地址（**仅存在有效 Key 时才启动监听**；监听失败后修复配置并重启应用或重新生成 Key 会重试）。建议仅在 Tailscale / 可信局域网使用 |
+| `AGENT_API_PORT` | `8640` | Agent API 监听端口（避开 32768–60999 临时端口段；与飞牛小管家 `8630`、Webhook Hub `8787` 错开；修改后重启应用生效） |
 
 ## 接入 Webhook Hub（多事件通知 + 心跳）
 
@@ -210,6 +217,53 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 
 > 说明：Webhook Hub 的任务引擎不会记录「哪条消息已通知过」，因此脚本把 cron 间隔（5 分钟）设得比回溯窗口（6 分钟）略短，让同一条消息只被一个运行窗口命中一次；任务级 `run_task` 无消息级去重，若把窗口开太大可能重复推送。本应用侧另有按事件冷却（默认 12 小时），测试通知会绕过开关与冷却。新版任务不依赖 `message` 关键词做事件路由（改用 `field_equals event`），`message` 关键词只用于心跳任务。
 
+## 运行轨迹日志与截图
+
+每次运行（定时 / 立即领取 / CLI）都会创建 `journal/<run_id>/`（`run_id` 形如 `20261226-212000-3fa2`）：
+
+- `journal.json`：运行元信息（开始 / 结束时间、触发方式、是否试运行、状态、错误、摘要）与 `steps[]`（序号、时间、`+t` 秒、动作、消息、`click: {x, y, text}`、页面 URL / 标题、`detail` 摘要、截图文件名、级别 `info/warn/error`）。
+- PNG 截图：关键节点通过 CDP 截图（打开结算页、按钮 disabled / 可用、勾选同意条款、点击下单前后、订单轮询、重新点击下单、失败结果等）；单次最多 40 张，自动保留最近 30 次运行。
+- 常见 `action`：`run_start` 开始运行、`free_games` 获取免费列表、`skip_done` 跳过已完成、`cdp_connected` CDP 已连接、`browser_tab` 创建标签页、`login_check` 检查登录态、`claim_start` 开始领取、`open_checkout` 打开结算页、`toggle_agree` 勾选同意条款、`button_disabled` 下单按钮暂不可用、`button_ready` 下单按钮可点击、`click_order` 点击下单、`click_order_retry` 重新点击下单、`order_poll` 等待订单结果、`result` 最终结果等。
+- 通知页「运行轨迹与截图」：可切换最近 10 次运行，查看每步耗时、点击坐标与目标文案、页面地址、截图缩略图（新标签页看原图）、页面文本摘要，或下载 `journal.json`；存在 `running` 轨迹时每 3 秒自动刷新。
+- 文件位置：`/var/apps/epic-claimer/var/journal/`（与失败快照 `debug/` 并存，不替代 `debug/*-fail.*`）。Agent API 可直接读取：`GET /api/agent/journal/latest`。
+
+## Agent API（临时高权限 Key，可选）
+
+- **生成**：管理界面「设置 → Agent API 高权限密钥」填写用途 / 领取人（写入日志用于区分调用方）与有效期（1–1440 分钟，默认 60），点击「生成高权限 Key」。明文 `epk_…` **只显示一次**；服务端只保存 SHA-256 摘要、前缀与有效期。Key 为高权限（`read` + `run`：读取监控数据与触发领取 / 测试通知 / 心跳；不能管理其他 Key，避免提权）。
+- **监听**：只有存在未过期、未吊销的 Key 时才监听 `AGENT_API_HOST:AGENT_API_PORT`（默认 `0.0.0.0:8640`；HTTP 明文，仅建议在 Tailscale / 可信局域网使用）；吊销最后一个有效 Key 后自动停止监听。管理界面本身仍只监听飞牛统一网关 `app.sock`，不占页面端口、不需要访问令牌。
+- **鉴权**：请求头 `Authorization: Bearer epk_…` 或 `X-API-Key: epk_…`；过期 / 吊销返回 401，只读 Key 调写接口返回 403。`GET /api/agent/health` 无需鉴权（只返回版本与 `auth_required: true`）。
+
+```bash
+KEY=epk_xxx   # 生成时只显示一次
+BASE=http://100.100.10.77:8640
+
+curl -H "Authorization: Bearer $KEY" $BASE/api/agent/status
+curl -H "Authorization: Bearer $KEY" $BASE/api/agent/journal/latest
+curl -H "Authorization: Bearer $KEY" "$BASE/api/agent/journal/file?run=<run_id>&name=06-login_check.png" -o step.png
+curl -H "Authorization: Bearer $KEY" "$BASE/api/agent/logs?lines=200"
+curl -H "Authorization: Bearer $KEY" $BASE/api/agent/debug/files
+curl -H "X-API-Key: $KEY" -X POST $BASE/api/agent/actions/run-now -H 'Content-Type: application/json' -d '{"dry_run": false}'
+```
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/agent/health` | 无鉴权健康检查 |
+| GET | `/api/agent/me` | 当前 Key 公开信息 + Agent API 监听状态 |
+| GET | `/api/agent/status` | 轻量实时状态（守护进程状态、是否运行中、最新轨迹摘要、下次运行计划） |
+| GET | `/api/agent/overview` | 完整概览（免费列表、计数、上次运行、脱敏配置视图、最新轨迹摘要） |
+| GET | `/api/agent/journal/runs?limit=20` | 最近运行轨迹列表 |
+| GET | `/api/agent/journal/latest` | 最新一次运行完整轨迹（无记录返回 `run: null`） |
+| GET | `/api/agent/journal/run?id=<run_id>` | 指定运行完整轨迹 |
+| GET | `/api/agent/journal/file?run=<run_id>&name=<文件名>` | 轨迹截图 / JSON（`download=1` 作为附件下载） |
+| GET | `/api/agent/logs?lines=200` | 最近日志（最多 300 行） |
+| GET | `/api/agent/debug/files` | 失败快照列表（附 API URL） |
+| GET | `/api/agent/debug/file?name=<文件名>` | 失败快照图片 / 文本 |
+| GET | `/api/agent/config` | 配置脱敏视图 |
+| GET | `/api/agent/notifications` | 通知状态与通道脱敏信息 |
+| POST | `/api/agent/actions/run-now` | 触发立即领取（body 可带 `{"dry_run": true}`） |
+| POST | `/api/agent/actions/test-webhook` | 发送测试通知（body 可带 `{"event": "claim_failed"}`） |
+| POST | `/api/agent/actions/heartbeat` | 立即发送心跳 |
+
 ### 失败原因（`failures[].reason`）
 
 | reason | 含义 / 处理 |
@@ -258,12 +312,16 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | `logs/claimer.log` | 运行日志（>2MB 轮转为 `.1`） |
 | `logs/lifecycle.log` | 安装 / 升级 / 启动 / 停止记录 |
 | `debug/*-fail.txt` / `*-fail.png` | 失败时的页面 URL + 文本快照与页面截图（诊断页面改版用，不含 Cookie；登录丢失为 `*-login.*`、安全验证为 `*-security.*`、异常为 `*-exception.*`；自动保留最新 80 个） |
+| `journal/<run_id>/journal.json` + `*.png` | 每次运行的逐步轨迹（动作、耗时、点击坐标与按钮文案、页面 URL / 文本摘要、截图）；保留最近 30 次、单次最多 40 张截图 |
+| `agent_keys.json` | Agent API 临时 Key 记录（只存 `epk_` 前缀、SHA-256 摘要、名称、有效期、吊销 / 最近使用；不存明文；尝试 `chmod 600`） |
 
 ## 安全说明
 
 - 不保存 Epic 账号密码；不把 Epic Cookie 写入应用数据目录或日志——默认复用飞牛「Chrome 浏览器」自身保存的会话；从 Ego / Chrome 导入时仅经 CDP 写入该浏览器（具体字段校验后写入，最多 500 个、仅限 epicgames 域名）。CDP 只用于在同源页面上下文里读 DOM 与模拟鼠标点击。
 - `WEBHOOK_URL` / `WEBHOOK_SPECIAL_URL` 含接收 Token：只写在权限 600 的 `epic-claimer.env`（以及 `data/` 下 gitignored 的本地草稿），日志与界面里一律脱敏（`mask_secret`）；界面只显示域名前缀与尾号。
-- 管理界面鉴权：只监听飞牛统一网关的 Unix Socket（`app.sock`，权限 666 供网关进程连接），**不开放任何 TCP 端口**，登录态由飞牛统一校验，应用不设访问令牌或密码（与 `xiaomi-camera-viewer` 一致）。只有显式开启 `WEB_TCP=1` 调试时才会在 `WEB_HOST:WEB_PORT` 上额外提供 HTTP（请自行限制来源）。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「导入 Epic 登录态」「保存白名单设置项」，保存设置时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
+- 管理界面鉴权：只监听飞牛统一网关的 Unix Socket（`app.sock`，权限 666 供网关进程连接），**不开放页面 TCP 端口**，登录态由飞牛统一校验，应用不设访问令牌或密码（与 `xiaomi-camera-viewer` 一致）。只有显式开启 `WEB_TCP=1` 调试时才会在 `WEB_HOST:WEB_PORT` 上额外提供 HTTP（请自行限制来源）。
+- 可选 Agent API：仅在存在有效临时 Key 时监听 `AGENT_API_HOST:AGENT_API_PORT`（默认 `0.0.0.0:8640`，HTTP 明文）；Key 形如 `epk_…`，只存 SHA-256、明文只显示一次、有效期 1–1440 分钟且可随时吊销，不提供管理 Key 的 API 以防提权，写操作需 `run` scope；吊销全部 Key 后立即停止监听。不需要 Agent API 时请吊销所有 Key，或将其限制在 Tailscale / 可信局域网。
+- 运行轨迹与失败快照中的截图可能包含 Epic 页面上的账号昵称或订单信息：只保存在应用数据目录（仅本机网关界面与持有效 Key 的 Agent 可读），提 Issue 时请注意打码。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「导入 Epic 登录态」「保存白名单设置项」，保存设置时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
 - 不向任何第三方上报数据；只访问 Epic 官方域名（界面卡片封面图直连 Epic CDN）、本机 CDP 与你配置的 Webhook Hub。
 - 自动化领取处于 Epic 服务条款的灰色地带，存在风控 / 封号理论风险，请自行评估（建议用不常用的小号先试）。
 
@@ -278,7 +336,7 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 
 ```powershell
 # 单元测试（纯函数 / 状态 / 多事件通知与特殊渠道 / 心跳 / 配置 / 调度 / Webhook Hub 配置脚本 / Web 管理界面统一网关模式）
-python -m unittest tests.test_epic_claimer tests.test_setup_webhook_hub tests.test_web -v
+python -m unittest tests.test_epic_claimer tests.test_setup_webhook_hub tests.test_web tests.test_export_epic_cookies tests.test_journal_agent -v
 
 # CDP 集成测试：需要本机 Chrome（自动 headless 启动）；无 Chrome 时自动跳过，可用 CHROME_PATH 指定
 python -m unittest tests.test_cdp_integration -v

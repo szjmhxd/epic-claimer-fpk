@@ -61,6 +61,39 @@
     test: '测试通知'
   };
 
+  var JOURNAL_ACTION_TEXT = {
+    run_start: '开始运行', free_games: '获取免费列表', free_games_error: '获取免费列表失败',
+    skip_done: '跳过已完成', cdp_connected: 'CDP 已连接', cdp_error: 'CDP 连接失败',
+    browser_tab: '创建标签页', login_check: '检查登录态',
+    claim_start: '开始处理游戏', open_checkout: '打开结算页',
+    toggle_agree: '勾选同意条款', toggle_agree_after: '勾选后页面',
+    button_disabled: '按钮暂不可用', button_ready: '下单按钮可点击',
+    click_order: '点击下单按钮', click_order_after: '点击后页面',
+    click_order_retry: '重新点击下单', click_order_retry_after: '重试后页面',
+    order_poll: '等待订单结果', reclick_skipped: '跳过重新点击',
+    dry_run: '试运行未点击', result: '本游戏结果', claim_error: '领取异常',
+    flow_error: '流程异常', error: '错误'
+  };
+
+  var JOURNAL_STATUS = {
+    running: { text: '运行中', cls: 'is-info', icon: 'clock' },
+    ok: { text: '已完成', cls: 'is-ok', icon: 'checkCircle' },
+    failed: { text: '有失败项', cls: 'is-bad', icon: 'alert' },
+    error: { text: '异常结束', cls: 'is-bad', icon: 'alert' },
+    api_error: { text: 'Epic 接口失败', cls: 'is-bad', icon: 'alert' },
+    no_free_games: { text: '无免费游戏', cls: 'is-muted', icon: 'minus' },
+    all_done: { text: '均已领取', cls: 'is-ok', icon: 'checkCircle' },
+    check_ok: { text: '检查正常', cls: 'is-ok', icon: 'checkCircle' },
+    not_logged_in: { text: '未登录 Epic', cls: 'is-bad', icon: 'alert' },
+    security_check: { text: '被安全验证拦截', cls: 'is-bad', icon: 'alert' },
+    browser_unreachable: { text: 'CDP 不可达', cls: 'is-bad', icon: 'alert' }
+  };
+
+  var JOURNAL_TRIGGER_TEXT = {
+    run_now: '手动触发', scheduled: '定时任务', retry: '失败重试',
+    cli: '命令行', check: '检查', auto: '自动'
+  };
+
   var TABS = ['free', 'history', 'notify', 'settings'];
 
   var state = {
@@ -74,7 +107,10 @@
       notifications: null,
       logs: null,
       debugFiles: null,
-      settings: null
+      settings: null,
+      journalRuns: null,
+      journalRun: null,
+      agentKeys: null
     },
     loading: {},
     errors: {},
@@ -85,7 +121,12 @@
     runTimer: null,
     toastTimer: null,
     clearArm: 0,
-    clearArmKey: ''
+    clearArmKey: '',
+    selectedJournalId: '',
+    journalUserPicked: false,
+    loadingJournal: false,
+    agentKeyPlain: null,
+    agentKeyBase: ''
   };
 
   // ----- 小工具 -----
@@ -296,8 +337,8 @@
   function needEndpoints(tab) {
     if (tab === 'free') return ['overview'];
     if (tab === 'history') return ['historyFree', 'historyClaimed'];
-    if (tab === 'notify') return ['notifications', 'logs', 'debugFiles'];
-    if (tab === 'settings') return ['settings'];
+    if (tab === 'notify') return ['notifications', 'logs', 'debugFiles', 'journalRuns'];
+    if (tab === 'settings') return ['settings', 'agentKeys'];
     return [];
   }
 
@@ -309,6 +350,8 @@
     if (name === 'logs') return api('logs?lines=120');
     if (name === 'debugFiles') return api('debug/files');
     if (name === 'settings') return api('settings');
+    if (name === 'journalRuns') return api('journal/runs?limit=10');
+    if (name === 'agentKeys') return api('agent-keys');
     return Promise.reject(new Error('未知接口'));
   }
 
@@ -337,6 +380,8 @@
         if (!silent || !state.data[name]) state.errors[tab] = err.message || '加载失败';
       });
     })).then(function () {
+      if (tab === 'notify') return refreshSelectedJournal();
+    }).then(function () {
       state.loading[tab] = false;
       if (state.tab === tab) {
         if (tab === 'settings') renderSettingsFromData();
@@ -344,6 +389,51 @@
         renderShell();
       }
     });
+  }
+
+  // ----- 运行轨迹：读取选中一次运行的详细步骤 -----
+  function refreshSelectedJournal() {
+    var runs = (state.data.journalRuns && state.data.journalRuns.runs) || [];
+    var id = state.selectedJournalId;
+    var exists = runs.some(function (r) { return r.id === id; });
+    // 默认跟随最新一次运行；用户手动点选旧记录后保持其选择
+    if ((!id || !exists) || (!state.journalUserPicked && runs.length)) {
+      id = runs.length ? runs[0].id : '';
+    }
+    state.selectedJournalId = id;
+    if (!id) { state.data.journalRun = null; return Promise.resolve(); }
+    return api('journal/run?id=' + encodeURIComponent(id)).then(function (res) {
+      if (state.selectedJournalId !== id) return;
+      state.data.journalRun = res.run || null;
+    }).catch(function () { /* 保留上一次详情，下一步刷新重试 */ });
+  }
+
+  function formatDuration(sec) {
+    if (sec === null || sec === undefined || isNaN(Number(sec))) return '—';
+    var n = Math.max(0, Math.round(Number(sec)));
+    if (n < 60) return n + ' 秒';
+    var m = Math.floor(n / 60), s = n % 60;
+    if (m < 60) return m + ' 分' + (s ? ' ' + s + ' 秒' : '');
+    var h = Math.floor(m / 60), mm = m % 60;
+    return h + ' 小时' + (mm ? ' ' + mm + ' 分' : '');
+  }
+
+  function formatRemaining(sec) {
+    if (sec === null || sec === undefined) return '';
+    var n = Number(sec);
+    if (!(n > 0)) return '已过期';
+    if (n < 60) return '不到 1 分钟';
+    var m = Math.floor(n / 60);
+    if (m < 60) return m + ' 分钟';
+    var h = Math.floor(m / 60), mm = m % 60;
+    return h + ' 小时' + (mm ? ' ' + mm + ' 分' : '');
+  }
+
+  function journalStatusInfo(status) {
+    var key = String(status || '');
+    if (JOURNAL_STATUS[key]) return JOURNAL_STATUS[key];
+    if (key.indexOf('login_') === 0) return { text: '登录态异常', cls: 'is-bad', icon: 'alert' };
+    return { text: key || '未知', cls: 'is-muted', icon: 'minus' };
   }
 
   // ----- 外壳（导航 / 标题 / 工具栏） -----
@@ -701,6 +791,129 @@
   }
 
   // ----- 通知页 -----
+  function selectJournal(id) {
+    if (!id) return;
+    state.selectedJournalId = id;
+    state.journalUserPicked = true;
+    state.loadingJournal = true;
+    if (state.tab === 'notify') renderNotify();
+    api('journal/run?id=' + encodeURIComponent(id)).then(function (res) {
+      if (state.selectedJournalId !== id) return;
+      state.data.journalRun = res.run || null;
+    }).catch(function (err) {
+      toast(err.message || '读取运行轨迹失败', 'bad');
+    }).then(function () {
+      state.loadingJournal = false;
+      if (state.tab === 'notify') renderNotify();
+    });
+  }
+
+  function reloadJournals() {
+    api('journal/runs?limit=10').then(function (res) {
+      state.data.journalRuns = res;
+      return refreshSelectedJournal();
+    }).then(function () {
+      if (state.tab === 'notify') { renderNotify(); renderShell(); }
+    }).catch(function (err) {
+      toast(err.message || '刷新运行轨迹失败', 'bad');
+    });
+  }
+
+  function renderJournalSection(out) {
+    var data = state.data.journalRuns || {};
+    var runs = data.runs || [];
+    out.push(el('div', { class: 'list-section-header row-between' },
+      el('span', { text: '运行轨迹与截图（' + runs.length + '）' }),
+      el('button', { type: 'button', class: 'btn btn--plain btn--compact', onclick: reloadJournals },
+        icon('refresh'), '刷新轨迹')));
+    out.push(el('p', { class: 'form-hint', text: '每次运行都会记录每一步做了什么、点击了哪里（坐标与按钮文案）、当时的页面地址与截图，方便排查失败原因；自动保留最近 30 次。也可通过 Agent API 实时读取。' }));
+    if (!runs.length) {
+      out.push(el('div', { class: 'card' },
+        el('p', { class: 't-subhead t-secondary', text: '还没有运行轨迹。点击「立即领取」或等到下次定时任务执行后，这里会出现每一步的操作记录与截图。' }),
+        el('p', { class: 'form-hint', text: data.dir || '' })));
+      return;
+    }
+    var runItems = runs.slice(0, 8).map(function (r) {
+      var active = r.id === state.selectedJournalId;
+      var info = journalStatusInfo(r.status);
+      var trig = JOURNAL_TRIGGER_TEXT[r.trigger] || r.trigger || '自动';
+      var line = trig + (r.dry_run ? ' · 试运行' : '') + ' · ' + (r.step_count || 0) + ' 步 · ' + (r.screenshot_count || 0) + ' 张截图';
+      if (r.duration_s !== null && r.duration_s !== undefined) line += ' · ' + formatDuration(r.duration_s);
+      return el('button', {
+        type: 'button', class: 'journal-run' + (active ? ' is-active' : ''), role: 'listitem',
+        'aria-pressed': active ? 'true' : 'false',
+        onclick: function () { selectJournal(r.id); }
+      },
+        el('span', { class: 'journal-run-top' },
+          el('span', { class: 'journal-run-time', text: fmtDateTime(r.started_at) }),
+          el('span', { class: 'tag ' + info.cls }, icon(info.icon), el('span', { text: info.text }))),
+        el('span', { class: 'journal-run-sub', text: line })
+      );
+    });
+    out.push(el('div', { class: 'journal-runs', role: 'list', 'aria-label': '最近运行记录' }, runItems));
+
+    var jr = state.data.journalRun;
+    if (state.loadingJournal && (!jr || jr.id !== state.selectedJournalId)) {
+      out.push(el('div', { class: 'card' }, el('p', { class: 't-subhead t-secondary', text: '正在读取这次运行的轨迹…' })));
+      return;
+    }
+    if (!jr || jr.id !== state.selectedJournalId) {
+      out.push(el('div', { class: 'card' }, el('p', { class: 't-subhead t-secondary', text: '选择上方一次运行查看每一步操作与截图。' })));
+      return;
+    }
+    var jinfo = journalStatusInfo(jr.status);
+    var jtrig = JOURNAL_TRIGGER_TEXT[jr.trigger] || jr.trigger || '自动';
+    var steps = jr.steps || [];
+    var detailHead = el('div', { class: 'journal-detail-head' },
+      el('div', { class: 'row-main' },
+        el('span', { class: 'row-title', text: fmtDateTime(jr.started_at) + ' · ' + jtrig + (jr.dry_run ? '（试运行）' : '') }),
+        el('span', { class: 'row-sub', text: '共 ' + steps.length + ' 步 · ' + formatDuration(jr.duration_s) + (jr.finished_at ? ' · 结束于 ' + fmtDateTime(jr.finished_at) : '') })),
+      el('span', { class: 'tag ' + jinfo.cls }, icon(jinfo.icon), el('span', { text: jinfo.text })),
+      jr.download_url ? el('a', { class: 'btn btn--plain btn--compact', href: BASE + jr.download_url, download: 'journal-' + jr.id + '.json' }, '下载 JSON') : null
+    );
+    var detailNodes = [detailHead];
+    if (jr.error) {
+      detailNodes.push(el('p', { class: 'journal-error', text: '错误：' + jr.error }));
+    }
+    if (!steps.length) {
+      detailNodes.push(el('p', { class: 't-subhead t-secondary journal-no-steps', text: '这次运行没有记录到步骤（可能刚刚开始或轨迹文件被清理）。' }));
+    } else {
+      var stepNodes = steps.map(function (st) {
+        var title = JOURNAL_ACTION_TEXT[st.action] || st.action || '步骤';
+        var lv = st.level === 'error' ? ' is-error' : (st.level === 'warn' ? ' is-warn' : '');
+        var head = el('div', { class: 'journal-step-head' },
+          el('span', { class: 'journal-step-num', text: String(st.n || '') }),
+          el('span', { class: 'journal-step-title', text: title }),
+          el('span', { class: 'journal-step-time', text: '+' + (st.t !== undefined ? st.t + 's' : '') + ' · ' + (fmtClock(parseIso(st.time) || new Date()) || '') })
+        );
+        var body = [head];
+        if (st.click) {
+          body.push(el('div', { class: 'journal-click-chip' },
+            el('span', { text: '点击坐标 (' + st.click.x + ', ' + st.click.y + ')' }),
+            st.click.text ? el('span', { class: 'journal-click-target', text: '「' + st.click.text + '」' }) : null));
+        }
+        if (st.message) body.push(el('p', { class: 'journal-step-msg', text: st.message }));
+        if (st.url) {
+          body.push(el('p', { class: 'journal-url', text: (st.title ? st.title + ' · ' : '') + st.url }));
+        }
+        if (st.screenshot && st.screenshot_url) {
+          var shotUrl = BASE + st.screenshot_url;
+          body.push(el('a', { class: 'journal-shot-link', href: shotUrl, target: '_blank', rel: 'noopener', title: '在新标签页查看原图' },
+            el('img', { class: 'journal-shot', src: shotUrl, alt: '步骤 ' + (st.n || '') + ' 截图：' + title, loading: 'lazy' })));
+        }
+        if (st.detail) {
+          body.push(el('details', { class: 'journal-detail' },
+            el('summary', { text: '页面文本 / 详情（' + String(st.detail).length + ' 字）' }),
+            el('pre', { class: 'journal-text', tabindex: '0', text: String(st.detail) })));
+        }
+        return el('div', { class: 'journal-step' + lv }, body);
+      });
+      detailNodes.push(el('div', { class: 'journal-steps' }, stepNodes));
+    }
+    out.push(el('div', { class: 'card journal-card' }, detailNodes));
+    out.push(el('p', { class: 'form-hint', text: '轨迹目录：' + (jr.journal_dir || data.dir || 'journal/') + '（保留最近 30 次，每次最多 40 张截图）' }));
+  }
+
   function renderNotify() {
     var view = $('#view');
     var n = state.data.notifications;
@@ -826,6 +1039,9 @@
         );
       })));
     }
+
+    // 运行轨迹（每步操作 + 点击坐标 + 截图）
+    renderJournalSection(out);
 
     // 运行日志
     out.push(el('div', { class: 'list-section-header row-between' },
@@ -985,6 +1201,169 @@
     return input;
   }
 
+  // ----- Agent API 高权限 Key -----
+  function agentApiBase(srv) {
+    var host = (srv && srv.host) ? String(srv.host) : '0.0.0.0';
+    var port = (srv && srv.port) ? srv.port : 8640;
+    if (host === '0.0.0.0' || host === '::' || host === '') host = location.hostname || 'NAS-IP';
+    return 'http://' + host + ':' + port;
+  }
+
+  function copyText(text, btn) {
+    function done() {
+      toast('已复制到剪贴板', 'ok');
+      if (btn) {
+        var old = btn.textContent;
+        btn.textContent = '已复制';
+        setTimeout(function () { if (btn) btn.textContent = old; }, 1600);
+      }
+    }
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.className = 'visually-hidden';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); done(); }
+      catch (e) { toast('复制失败，请手动选择 Key 文本复制', 'bad'); }
+      ta.remove();
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function renderAgentKeysSection() {
+    var host = document.getElementById('agent-keys-section');
+    if (!host) return;
+    var ak = state.data.agentKeys || {};
+    var keys = ak.keys || [];
+    var srv = ak.server || { running: false, host: '0.0.0.0', port: ak.default_port || 8640, error: '' };
+    var out = [];
+    out.push(el('h2', { class: 'list-section-header', text: 'Agent API 高权限密钥' }));
+    out.push(el('div', { class: 'list' },
+      el('div', { class: 'import-block' },
+        el('p', { class: 'import-text', text: '生成带有效期的高权限临时 Key，让 Agent 通过独立 API 实时读取运行状态、运行轨迹与每步截图、日志，并可触发立即领取。明文只显示一次，服务端只保存 SHA-256；到期或吊销后立即返回 401。' }),
+        el('p', { class: 'form-hint', text: srv.running
+          ? ('Agent API 正在监听 ' + agentApiBase(srv) + '/api/agent/*（请求头 Authorization: Bearer <Key>）')
+          : ('Agent API 尚未监听：生成第一个有效 Key 后会自动监听独立端口 ' + (srv.port || ak.default_port || 8640) + '；管理页面本身仍只走飞牛统一网关，不占端口。') }),
+        srv.error ? el('p', { class: 'agent-key-error', text: '监听异常：' + srv.error }) : null,
+        el('p', { class: 'form-hint', text: '常用接口：GET /api/agent/status · /journal/latest · /journal/file?run=&name= · /logs · POST /api/agent/actions/run-now（实时轮询建议 1–2 秒）' })
+      )));
+
+    if (state.agentKeyPlain) {
+      var token = state.agentKeyPlain;
+      var copyBtn = el('button', { type: 'button', class: 'btn btn--tinted btn--compact', onclick: function () { copyText(token, copyBtn); } }, '复制 Key');
+      out.push(el('div', { class: 'list agent-key-plain' },
+        el('div', { class: 'import-block' },
+          el('p', { class: 'agent-key-plain-title', text: '新 Key 明文只显示这一次，请立即复制保存（刷新或离开页面后不再显示）' }),
+          el('code', { class: 'code-inline agent-key-code', text: token }),
+          el('div', { class: 'import-row' },
+            copyBtn,
+            el('button', { type: 'button', class: 'btn btn--plain btn--compact', onclick: function () { state.agentKeyPlain = null; renderAgentKeysSection(); } }, '我已保存，隐藏')),
+          state.agentKeyBase ? el('p', { class: 'form-hint', text: 'API 地址：' + state.agentKeyBase + '/api/agent' }) : null,
+          state.agentKeyBase ? el('code', { class: 'code-inline agent-key-code', text: 'curl -H "Authorization: Bearer ' + token.slice(0, 12) + '…" ' + state.agentKeyBase + '/api/agent/status' }) : null
+        )));
+    }
+
+    var nameInput = el('input', { class: 'field', id: 'agent-key-name', type: 'text', maxlength: '60', placeholder: '例如：调试领取 / Trae Agent', autocomplete: 'off' });
+    var ttlInput = el('input', { class: 'field', id: 'agent-key-ttl', type: 'number', min: '1', max: '1440', step: '1', value: '60', inputmode: 'numeric' });
+    var ttlMin = ak.min_ttl_minutes || 1, ttlMax = ak.max_ttl_minutes || 1440, ttlDefault = ak.default_ttl_minutes || 60;
+    var createBtn = el('button', { type: 'button', class: 'btn btn--tinted', onclick: function () { createAgentKey(createBtn, nameInput, ttlInput, ttlMin, ttlMax); } }, '生成高权限 Key');
+    out.push(el('div', { class: 'list' },
+      formRow('agent-key-name', '用途 / 领取人', '会写入日志，用来区分是哪位 Agent 在调用', nameInput),
+      formRow('agent-key-ttl', '有效期（分钟）', '默认 ' + ttlDefault + ' 分钟，范围 ' + ttlMin + '–' + ttlMax + ' 分钟（最长 24 小时）；到期自动失效', ttlInput),
+      el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: '权限范围' }), el('small', { text: '高权限：读取全部监控数据 + 触发立即领取 / 测试通知 / 心跳；不能管理其他 Key' })),
+        el('span', { class: 'static-value', text: '读取 + 触发' })),
+      el('div', { class: 'form-static' },
+        el('div', { class: 'static-label' }, el('span', { text: '已生成的 Key' }), el('small', { text: keys.length ? '共 ' + keys.length + ' 条记录（含已过期 / 已吊销）' : '暂无' })),
+        createBtn)
+    ));
+
+    if (keys.length) {
+      var keyRows = keys.map(function (k) {
+        var active = k.status === 'active';
+        var stText = active ? '有效' : (k.status === 'expired' ? '已过期' : '已吊销');
+        var sub = '前缀 ' + k.prefix + ' · 有效期 ' + k.ttl_minutes + ' 分钟 · 到期 ' + fmtDateTime(k.expires_at);
+        if (active) sub += '（剩余 ' + formatRemaining(k.remaining_sec) + '）';
+        sub += k.last_used_at ? (' · 最近使用 ' + fmtDateTime(k.last_used_at)) : ' · 尚未使用';
+        var row = el('div', { class: 'agent-key-row' },
+          el('div', { class: 'row-main' },
+            el('span', { class: 'row-title', text: k.name }),
+            el('span', { class: 'row-sub', text: sub })),
+          el('span', { class: 'tag ' + (active ? 'is-ok' : (k.status === 'expired' ? 'is-warn' : 'is-muted')) },
+            icon(active ? 'checkCircle' : (k.status === 'expired' ? 'clock' : 'minus')),
+            el('span', { text: stText })));
+        if (active) {
+          var rb = el('button', { type: 'button', class: 'btn btn--danger btn--compact', onclick: function () { armRevoke(rb, k.id, k.name); } }, '吊销');
+          row.appendChild(rb);
+        }
+        return row;
+      });
+      out.push(el('div', { class: 'list agent-key-list' }, keyRows));
+    }
+    out.push(el('p', { class: 'form-hint', text: 'Key 保存在数据目录 agent_keys.json（只存 SHA-256 摘要）；Agent 调用时带 Authorization: Bearer epk_... 或 X-API-Key。' }));
+    setChildren(host, out);
+  }
+
+  function createAgentKey(btn, nameInput, ttlInput, ttlMin, ttlMax) {
+    if (btn.disabled) return;
+    var name = (nameInput.value || '').trim();
+    if (!name) { toast('请填写用途 / 领取人名称', 'bad'); nameInput.focus(); return; }
+    var ttl = parseInt(ttlInput.value, 10);
+    if (isNaN(ttl) || ttl < ttlMin || ttl > ttlMax) {
+      toast('有效期应为 ' + ttlMin + '–' + ttlMax + ' 分钟的整数', 'bad');
+      ttlInput.focus();
+      return;
+    }
+    btn.disabled = true;
+    api('agent-keys', { method: 'POST', body: { name: name, ttl_minutes: ttl } }).then(function (res) {
+      state.agentKeyPlain = res.key || '';
+      state.agentKeyBase = agentApiBase(res.server || (state.data.agentKeys && state.data.agentKeys.server) || {});
+      state.data.agentKeys = Object.assign({}, state.data.agentKeys || {}, {
+        keys: res.keys || [],
+        server: res.server || (state.data.agentKeys && state.data.agentKeys.server) || {}
+      });
+      nameInput.value = '';
+      toast(res.message || '已生成高权限 Key', 'ok', 6000);
+      renderAgentKeysSection();
+      var plain = document.querySelector('.agent-key-plain');
+      if (plain && plain.scrollIntoView) plain.scrollIntoView({ block: 'nearest' });
+    }).catch(function (err) {
+      toast(err.message || '生成 Key 失败', 'bad', 5000);
+    }).then(function () { btn.disabled = false; });
+  }
+
+  function revokeAgentKey(btn, id, name) {
+    btn.disabled = true;
+    api('agent-keys/revoke', { method: 'POST', body: { id: id } }).then(function (res) {
+      state.data.agentKeys = Object.assign({}, state.data.agentKeys || {}, {
+        keys: res.keys || [],
+        server: res.server || (state.data.agentKeys && state.data.agentKeys.server) || {}
+      });
+      toast('已吊销「' + name + '」的 Key；如它在页面里显示过，请同时刷新', 'ok', 5000);
+      renderAgentKeysSection();
+    }).catch(function (err) {
+      btn.disabled = false;
+      toast(err.message || '吊销失败', 'bad');
+    });
+  }
+
+  function armRevoke(btn, id, name) {
+    if (btn.dataset.armed === '1') { revokeAgentKey(btn, id, name); return; }
+    btn.dataset.armed = '1';
+    var old = btn.textContent;
+    btn.textContent = '确认吊销';
+    toast('再次点击将吊销「' + name + '」的 Key', 'info');
+    setTimeout(function () {
+      if (btn && btn.dataset.armed === '1') { btn.dataset.armed = ''; btn.textContent = old; }
+    }, 4000);
+  }
+
   function renderSettingsFromData() {
     var view = $('#view');
     var s = state.data.settings;
@@ -1108,10 +1487,14 @@
         el('span', { class: 'static-value', text: s.webhook_configured ? '统一渠道' : '未配置' }))
     ));
 
+    // Agent API 高权限密钥（独立挂载点，增删 Key 时只重绘这一段，不影响未保存的表单改动）
+    out.push(el('div', { id: 'agent-keys-section' }));
+
     var saveBtn = el('button', { type: 'button', class: 'btn btn--prominent btn--block', onclick: function () { saveSettings(saveBtn); } }, '保存设置');
     out.push(el('div', { class: 'form-actions' }, saveBtn, el('p', { class: 'form-hint', text: '配置文件：' + (s.env_file || 'epic-claimer.env') + '。保存后立即生效，不需要重启应用。' })));
 
     setChildren(view, out);
+    renderAgentKeysSection();
   }
 
   function armClear(btn, key) {
@@ -1312,6 +1695,12 @@
     if (state.tab !== 'free') loadTab('free', true); // 预取概览，供历史/通知页侧边栏和工具栏使用
     setInterval(refreshSilently, REFRESH_MS);
     setInterval(tickCountdown, TICK_MS);
+    // 通知页正在运行领取时，每 3 秒刷新运行轨迹，实时看到每一步与截图
+    setInterval(function () {
+      if (document.hidden || state.tab !== 'notify' || state.loading.notify) return;
+      var runs = (state.data.journalRuns && state.data.journalRuns.runs) || [];
+      if (runs.length && runs[0].running) loadTab('notify', true);
+    }, 3000);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initApp);

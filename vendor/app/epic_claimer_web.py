@@ -26,7 +26,9 @@ try:  # Windows 的 socketserver 没有 UnixStreamServer（仅影响本地开发
     from socketserver import UnixStreamServer
 except ImportError:  # pragma: no cover
     UnixStreamServer = None
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
+
+import epic_agent_api
 
 DEFAULT_WEB_PORT = 39393
 MAX_BODY_BYTES = 256 * 1024
@@ -191,6 +193,8 @@ class WebContext:
         self.lock = threading.Lock()
         self.import_lock = threading.Lock()
         self.live_cache = {"ts": 0.0, "current": [], "upcoming": [], "error": "", "ok": False}
+        self.agent_store = None
+        self.agent_server = None
 
     # ---- 数据读取 ----
     def load_state(self):
@@ -306,6 +310,12 @@ class WebContext:
             "upcoming": len(upcoming),
         }
         run_state = self.runner.status() if self.runner else "idle"
+        latest_journal = None
+        try:
+            runs = self.epic.list_journal_runs(self.epic.journal_root(self.cfg), limit=1)
+            latest_journal = runs[0] if runs else None
+        except Exception:  # noqa: BLE001
+            pass
         return {
             "ok": True,
             "app": {"name": self.epic.APP_NAME, "version": self.epic.APP_VERSION},
@@ -322,6 +332,7 @@ class WebContext:
             "counts": counts,
             "last_run": self.lean_last_run(state),
             "manual": state.data.get("manual") or {},
+            "latest_journal": latest_journal,
         }
 
     def api_history_free(self, limit=200):
@@ -651,6 +662,93 @@ class WebContext:
         finally:
             self.import_lock.release()
 
+    # ---- 运行轨迹（每步操作 + 截图） ----
+    def api_journal_runs(self, limit=12):
+        try:
+            limit = max(1, min(50, int(limit)))
+        except (TypeError, ValueError):
+            limit = 12
+        root = self.epic.journal_root(self.cfg)
+        runs = self.epic.list_journal_runs(root, limit=limit)
+        return {"ok": True, "dir": root, "total": len(runs), "runs": runs}
+
+    def api_journal_run(self, run_id=""):
+        root = self.epic.journal_root(self.cfg)
+        rid = str(run_id or "").strip()
+        if not rid:
+            runs = self.epic.list_journal_runs(root, limit=1)
+            if not runs:
+                return 404, {"ok": False, "message": "还没有运行轨迹：执行一次领取后会自动记录每一步与截图"}
+            rid = runs[0]["id"]
+        data = self.epic.load_journal(root, rid)
+        if not data:
+            return 404, {"ok": False, "message": "运行轨迹不存在或已被自动清理（保留最近 30 次）"}
+        real_id = data.get("id") or rid
+        for st in data.get("steps") or []:
+            if st.get("screenshot"):
+                st["screenshot_url"] = f"api/journal/file?run={quote(real_id)}&name={quote(st['screenshot'])}"
+        data["journal_dir"] = root
+        data["download_url"] = f"api/journal/file?run={quote(real_id)}&name=journal.json&download=1"
+        return 200, {"ok": True, "run": data}
+
+    def journal_file(self, run_id, name):
+        return self.epic.journal_file_path(self.epic.journal_root(self.cfg), run_id, name)
+
+    # ---- Agent API 高权限临时 Key ----
+    def api_agent_keys(self):
+        server = self.agent_server.status() if self.agent_server else {}
+        keys = self.agent_store.list_keys() if self.agent_store else []
+        return {
+            "ok": True,
+            "keys": keys,
+            "server": server,
+            "default_ttl_minutes": epic_agent_api.DEFAULT_TTL_MINUTES,
+            "min_ttl_minutes": epic_agent_api.MIN_TTL_MINUTES,
+            "max_ttl_minutes": epic_agent_api.MAX_TTL_MINUTES,
+            "default_port": epic_agent_api.DEFAULT_AGENT_PORT,
+            "scopes": list(epic_agent_api.SCOPES),
+            "scope_labels": epic_agent_api.SCOPE_LABELS,
+            "has_store": self.agent_store is not None,
+        }
+
+    def api_agent_key_create(self, payload):
+        if not self.agent_store or not self.agent_server:
+            return 500, {"ok": False, "message": "Agent API 未初始化，请确认应用以守护进程模式启动"}
+        payload = payload or {}
+        try:
+            rec, token = self.agent_store.create(
+                name=payload.get("name"),
+                ttl_minutes=payload.get("ttl_minutes", epic_agent_api.DEFAULT_TTL_MINUTES),
+            )
+        except ValueError as exc:
+            return 400, {"ok": False, "message": str(exc)}
+        except OSError as exc:
+            return 500, {"ok": False, "message": f"保存 Key 失败：{exc}"}
+        started = self.agent_server.ensure_started()
+        status = self.agent_server.status()
+        self.log(f"已生成 Agent API 高权限 Key：{rec['name']}（id={rec['id']}，有效期 {rec['ttl_minutes']} 分钟，权限 {','.join(rec['scopes'])}）")
+        msg = f"已生成高权限 Key，有效期 {rec['ttl_minutes']} 分钟。明文只显示这一次，请立即复制保存"
+        if not started:
+            msg += f"。注意：Agent API 监听启动失败（{status.get('error') or '端口不可用'}），请检查端口占用或修改 AGENT_API_PORT"
+        return 200, {"ok": True, "key": token, "record": rec, "server": status, "message": msg,
+                     "keys": self.agent_store.list_keys()}
+
+    def api_agent_key_revoke(self, payload):
+        if not self.agent_store:
+            return 500, {"ok": False, "message": "Agent API 未初始化"}
+        key_id = str((payload or {}).get("id") or "").strip()
+        if not key_id:
+            return 400, {"ok": False, "message": "缺少要吊销的 Key id"}
+        if not self.agent_store.revoke(key_id):
+            return 404, {"ok": False, "message": "Key 不存在或已经吊销"}
+        self.log(f"已吊销 Agent API Key：id={key_id}")
+        if self.agent_server and self.agent_store.active_count() == 0:
+            self.agent_server.stop()
+            self.log("Agent 监控 API 已停止监听（当前没有有效 Key）")
+        return 200, {"ok": True, "message": "已吊销该 Key，之后用它会返回 401",
+                     "keys": self.agent_store.list_keys(),
+                     "server": self.agent_server.status() if self.agent_server else {}}
+
     # ---------------------------------------------------------------------------
 # HTTP 服务
 # ---------------------------------------------------------------------------
@@ -759,6 +857,22 @@ def make_handler(ctx):
                         inline = ctype.startswith("image/") and not want_download
                         return self._serve_file(full, ctype, download_name=None if (inline and not want_download) else name,
                                                 inline=inline, head_only=head_only)
+                    if path == "/api/journal/runs":
+                        return self._json(200, ctx.api_journal_runs((qs.get("limit") or ["12"])[0] or 12))
+                    if path == "/api/journal/run":
+                        code, payload = ctx.api_journal_run((qs.get("id") or [""])[0])
+                        return self._json(code, payload)
+                    if path == "/api/journal/file":
+                        found = ctx.journal_file((qs.get("run") or [""])[0], (qs.get("name") or [""])[0])
+                        if not found:
+                            return self._json(404, {"ok": False, "error": "not found", "message": "轨迹文件不存在"})
+                        full, ctype = found
+                        want_download = (qs.get("download") or [""])[0] in ("1", "true", "yes")
+                        inline = ctype.startswith("image/") and not want_download
+                        return self._serve_file(full, ctype, download_name=None if inline else (qs.get("name") or [""])[0],
+                                                inline=inline, head_only=head_only)
+                    if path == "/api/agent-keys":
+                        return self._json(200, ctx.api_agent_keys())
                     if path == "/api/logs/download":
                         full = ctx.logs_file_path()
                         if not os.path.isfile(full):
@@ -797,6 +911,12 @@ def make_handler(ctx):
                         return self._json(code, payload)
                     if path == "/api/settings":
                         code, payload = ctx.api_settings_save(body)
+                        return self._json(code, payload)
+                    if path == "/api/agent-keys":
+                        code, payload = ctx.api_agent_key_create(body)
+                        return self._json(code, payload)
+                    if path == "/api/agent-keys/revoke":
+                        code, payload = ctx.api_agent_key_revoke(body)
                         return self._json(code, payload)
                     return self._json(404, {"ok": False, "error": "not found", "path": path})
                 return self._json(405, {"ok": False, "error": "method not allowed"})
@@ -877,11 +997,17 @@ class WebServers:
         self.urls = []
         self._closed = False
         self.log = None
+        self.agent_server = None
 
     def shutdown_all(self):
         if self._closed:
             return
         self._closed = True
+        if self.agent_server is not None:
+            try:
+                self.agent_server.stop()
+            except Exception:  # noqa: BLE001
+                pass
         if self.tcp is not None:
             try:
                 self.tcp.shutdown()
@@ -906,6 +1032,11 @@ def start_servers(epic, cfg, log, runner=None, host=None, port=None, bind_socket
     handler = make_handler(ctx)
     res = WebServers()
     res.log = log
+    try:
+        _, agent_srv = epic_agent_api.start_agent_api(epic, cfg, log, runner, ctx)
+        res.agent_server = agent_srv
+    except Exception as exc:  # noqa: BLE001
+        log(f"Agent 监控 API 初始化失败（不影响页面与领取）：{exc}", "WARN")
     # 默认只监听飞牛统一网关的 unix socket（不占用任何 TCP 端口）；
     # 只有显式传 tcp=True（WEB_TCP=1）或 `--web` 本地预览显式给了 host/port 时才额外监听 TCP。
     if tcp is None:
