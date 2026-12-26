@@ -31,6 +31,7 @@ import shutil
 import socket
 import struct
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -39,13 +40,15 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
 # ---------------------------------------------------------------------------
 FREE_GAMES_API = "https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions"
 EPIC_ACCOUNT_URL = "https://www.epicgames.com/account/personal"
+# Epic 账号订单历史（含免费领取与购买），在已登录的账号页同源 fetch 读取，用于核对游戏是否已在库
+EPIC_ORDER_HISTORY_URL = "https://accounts.epicgames.com/account/v2/payment/ajaxGetOrderHistory"
 PURCHASE_URL_TEMPLATE = (
     "https://www.epicgames.com/store/purchase?highlightColor=0078f2"
     "&offers=1-{namespace}-{offer_id}&orderId&purchaseToken&showNavigation=true"
@@ -206,6 +209,7 @@ DEFAULTS = {
     "RETRY_COOLDOWN_MIN": "180",             # 有游戏未领到（失败/未登录）时的重试间隔（分钟）
     "CLAIM_TIMEOUT": "75",                   # 点击下单后等待订单结果的秒数
     "PAGE_TIMEOUT": "45",                    # 打开页面 / 等待按钮出现的秒数
+    "LIBRARY_CACHE_HOURS": "6",              # Epic 账号库（订单历史）缓存小时数；期间直接查缓存，减少重复探测；0 = 每次刷新
     "MAX_CLAIMS_PER_RUN": "0",               # 单次最多尝试领取几个（0 = 不限）
     "WEBHOOK_URL": "",                       # 统一通知渠道：Webhook Hub 会话接收 URL（含 Token），留空则不发通知
     "WEBHOOK_SPECIAL_URL": "",               # 特殊渠道：登录丢失 / 无法访问等事件的独立接收 URL（额外发送）
@@ -926,6 +930,356 @@ def check_login(page, cfg, log):
     if "/id/login" in (snap.get("href") or ""):
         return "not_logged_in", "未登录（跳转到 Epic 登录页）"
     return "unknown", f"无法确认登录态（当前页面 {snap.get('href') or '未知'}）"
+
+
+# ---------------------------------------------------------------------------
+# 浏览器登录态探测 + Epic 账号库（订单历史）缓存核对
+# ---------------------------------------------------------------------------
+LOGIN_HINTS = {
+    "logged_in": "Chrome 浏览器里的 Epic 已登录，可以核对账号库并领取免费游戏。",
+    "not_logged_in": "需要先在飞牛「Chrome 浏览器」里登录 Epic 账号；登录验证过不去时，可从 Ego / Edge 导入 Cookie。",
+    "security_check": "Epic / Cloudflare 弹出了安全验证。请在「Chrome 浏览器」窗口里手动完成验证，确认能看到账号页后再点「重新检测登录状态」。",
+    "unreachable": "连不上飞牛「Chrome 浏览器」CDP。请确认应用中心里的 Chrome 浏览器正在运行，并保留至少一个未关闭的标签页。",
+    "unknown": "无法确认 Epic 登录态（账号页打开超时或改版）。请先在「Chrome 浏览器」里打开 https://www.epicgames.com/account/personal 看是否正常，再点「重新检测登录状态」。",
+}
+LIBRARY_FILE_NAME = "library.json"
+LIBRARY_MAX_PAGES = 30
+LIBRARY_LOCK = threading.RLock()
+
+
+def login_hint(state_name):
+    return LOGIN_HINTS.get(state_name or "unknown", LOGIN_HINTS["unknown"])
+
+
+def default_login_view(state_name="unknown", detail="", checked_at="", **extra):
+    out = {
+        "state": state_name,
+        "detail": detail,
+        "hint": login_hint(state_name),
+        "url": "",
+        "title": "",
+        "checked_at": checked_at,
+        "elapsed_s": 0,
+        "browser": "",
+    }
+    out.update(extra)
+    return out
+
+
+def library_path(cfg):
+    return os.path.join(cfg.data_dir, LIBRARY_FILE_NAME)
+
+
+def empty_library():
+    return {
+        "version": 1,
+        "synced_at": "",
+        "synced_ts": 0,
+        "last_attempt_at": "",
+        "source": "epic_account_orders",
+        "pages": 0,
+        "count": 0,
+        "offers": {},
+        "namespaces": {},
+        "last_error": "",
+        "login_state": "",
+    }
+
+
+def load_library(cfg):
+    data = empty_library()
+    try:
+        with open(library_path(cfg), "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            data.update(raw)
+            if not isinstance(data.get("offers"), dict):
+                data["offers"] = {}
+            if not isinstance(data.get("namespaces"), dict):
+                data["namespaces"] = {}
+    except (OSError, ValueError):
+        pass
+    return data
+
+
+def save_library(cfg, data):
+    with LIBRARY_LOCK:
+        try:
+            os.makedirs(os.path.dirname(library_path(cfg)), exist_ok=True)
+            tmp = library_path(cfg) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, library_path(cfg))
+        except OSError:
+            pass
+
+
+def build_library_from_items(items, pages=0, now_ts=None, login_state="logged_in"):
+    now_ts = now_ts or time.time()
+    offers, namespaces, identities = {}, {}, set()
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        oid = str(it.get("offer_id") or "").strip()
+        ns = str(it.get("namespace") or "").strip()
+        title = str(it.get("title") or "").strip()
+        if not oid and not ns:
+            continue
+        if oid:
+            offers[oid] = {"namespace": ns, "title": title}
+        if ns:
+            namespaces[ns] = {"offer_id": oid, "title": title}
+        identities.add(oid or ("ns:" + ns))
+    data = empty_library()
+    data.update({
+        "synced_at": iso_local(),
+        "synced_ts": now_ts,
+        "last_attempt_at": iso_local(),
+        "source": "epic_account_orders",
+        "pages": int(pages or 0),
+        "count": len(identities),
+        "offers": offers,
+        "namespaces": namespaces,
+        "last_error": "",
+        "login_state": login_state or "logged_in",
+    })
+    return data
+
+
+def save_library_snapshot(cfg, items, pages=0, now_ts=None, login_state="logged_in"):
+    data = build_library_from_items(items, pages=pages, now_ts=now_ts, login_state=login_state)
+    with LIBRARY_LOCK:
+        save_library(cfg, data)
+    return data
+
+
+def record_library_error(cfg, message):
+    with LIBRARY_LOCK:
+        data = load_library(cfg)
+        data["last_error"] = truncate(str(message or "读取 Epic 账号库失败"), 240)
+        data["last_attempt_at"] = iso_local()
+        save_library(cfg, data)
+    return data
+
+
+def mark_library_owned(cfg, game, title="", source="app_claim", now_ts=None):
+    """领取成功后增量写入账号库缓存，避免为了确认刚领取的游戏再探测一次订单历史。"""
+    oid = str((game or {}).get("offer_id") or "").strip()
+    ns = str((game or {}).get("namespace") or "").strip()
+    if not oid and not ns:
+        return None
+    title = title or (game or {}).get("title") or ""
+    with LIBRARY_LOCK:
+        data = load_library(cfg)
+        changed = False
+        if oid and oid not in data["offers"]:
+            data["offers"][oid] = {"namespace": ns, "title": title, "source": source}
+            changed = True
+        if ns and ns not in data["namespaces"]:
+            data["namespaces"][ns] = {"offer_id": oid, "title": title, "source": source}
+            changed = True
+        if changed:
+            data["count"] = max(int(data.get("count") or 0), len(data["offers"]))
+            data["last_marked_at"] = iso_local()
+            save_library(cfg, data)
+    return data
+
+
+def library_stale(cfg, library=None, now_ts=None):
+    ttl_hours = max(0, cfg.int("LIBRARY_CACHE_HOURS", 6))
+    if ttl_hours <= 0:
+        return True
+    library = library if library is not None else load_library(cfg)
+    synced_ts = float(library.get("synced_ts") or 0)
+    if synced_ts <= 0:
+        return True
+    return (now_ts or time.time()) - synced_ts >= ttl_hours * 3600
+
+
+def library_has(library, game):
+    if not library or not isinstance(game, dict):
+        return False
+    oid = str(game.get("offer_id") or "").strip()
+    ns = str(game.get("namespace") or "").strip()
+    offers = library.get("offers") or {}
+    namespaces = library.get("namespaces") or {}
+    return bool((oid and oid in offers) or (ns and ns in namespaces))
+
+
+def apply_library_to_state(state, library, games, now=None):
+    """把「Epic 账号库里已拥有」的当前免费游戏写入 state.offers（already_owned），返回本次新标记的游戏列表。"""
+    marked = []
+    if not library or not games:
+        return marked
+    for g in games:
+        if not isinstance(g, dict) or not g.get("offer_id"):
+            continue
+        if not library_has(library, g) or state.is_done(g):
+            continue
+        res = make_result(g, "already_owned", "已在 Epic 库中", "Epic 账号订单历史确认已拥有")
+        state.record(g, res, now)
+        marked.append(g)
+    return marked
+
+
+def _order_history_js(url):
+    js = """
+(async () => {
+  const baseUrl = __ORDER_URL__;
+  const maxPages = __MAX_PAGES__;
+  const out = { ok: false, items: [], pages: 0, error: '', login_required: false, status: 0 };
+  const seen = {};
+  let next = '';
+  for (let page = 0; page < maxPages; page++) {
+    const u = baseUrl + (baseUrl.indexOf('?') >= 0 ? '&' : '?') +
+      'sortDir=DESC&sortBy=DATE&locale=en-US&nextPageToken=' + encodeURIComponent(next || '');
+    let res;
+    try {
+      res = await fetch(u, { credentials: 'include', headers: { 'Accept': 'application/json' } });
+    } catch (e) {
+      out.error = '请求 Epic 订单历史失败：' + (e && e.message ? e.message : e);
+      break;
+    }
+    out.status = res.status;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.status === 401 || res.status === 403) {
+      out.login_required = true;
+      out.error = 'HTTP ' + res.status + '（Epic 要求重新登录或拦截了请求）';
+      break;
+    }
+    if (!res.ok || ct.indexOf('json') < 0) {
+      out.error = 'HTTP ' + res.status + '（返回不是 JSON，可能被安全验证拦截）';
+      break;
+    }
+    let data;
+    try { data = await res.json(); } catch (e) { out.error = '解析 Epic 订单历史失败'; break; }
+    if (data && (data.needLogin || (data.data && data.data.needLogin))) {
+      out.login_required = true;
+      out.error = 'Epic 要求重新登录';
+      break;
+    }
+    const body = (data && data.data && !data.orders) ? data.data : data;
+    const orders = (body && body.orders) || [];
+    out.pages += 1;
+    for (const o of orders) {
+      const its = (o && o.items) || [];
+      for (const it of its) {
+        if (!it) continue;
+        const oid = String(it.offerId || it.offer_id || '').trim();
+        const ns = String(it.namespace || '').trim();
+        if (!oid && !ns) continue;
+        const key = oid + '|' + ns;
+        if (seen[key]) continue;
+        seen[key] = 1;
+        out.items.push({ offer_id: oid, namespace: ns, title: String(it.description || it.title || '') });
+      }
+    }
+    next = String((body && body.nextPageToken) || (data && data.nextPageToken) || '');
+    if (!next) { out.ok = true; break; }
+    if (out.pages >= maxPages) { out.ok = true; break; }
+  }
+  if (!out.ok && !out.error) out.error = '读取 Epic 订单历史失败';
+  return JSON.stringify(out);
+})()
+"""
+    return js.replace("__ORDER_URL__", json.dumps(url, ensure_ascii=False)).replace("__MAX_PAGES__", str(LIBRARY_MAX_PAGES))
+
+
+def fetch_library_orders(page, cfg, log):
+    """在当前已登录的 Epic 账号页里读取订单历史，只返回精简的 offerId / namespace / 标题。"""
+    timeout = max(20, cfg.int("PAGE_TIMEOUT", 45))
+    try:
+        raw = page.eval_js(_order_history_js(EPIC_ORDER_HISTORY_URL), timeout=timeout, await_promise=True)
+        if isinstance(raw, str):
+            data = json.loads(raw or "{}")
+        elif isinstance(raw, dict):
+            data = raw
+        else:
+            raise ValueError("订单历史脚本没有返回内容")
+        if not isinstance(data, dict):
+            raise ValueError("订单历史脚本返回格式异常")
+        out = {
+            "ok": bool(data.get("ok")),
+            "items": data.get("items") if isinstance(data.get("items"), list) else [],
+            "pages": int(data.get("pages") or 0),
+            "status": int(data.get("status") or 0),
+            "error": str(data.get("error") or ""),
+            "login_required": bool(data.get("login_required")),
+        }
+        if not out["ok"] and not out["error"]:
+            out["error"] = "读取 Epic 订单历史失败"
+    except Exception as exc:  # noqa: BLE001
+        out = {"ok": False, "items": [], "pages": 0, "status": 0, "error": f"读取 Epic 订单历史失败：{exc}", "login_required": False}
+    log(f"Epic 账号库订单历史读取{'成功' if out['ok'] else '失败'}：{len(out['items'])} 条 / {out['pages']} 页"
+        + ("" if out["ok"] else f"（{out['error']}）"), "INFO" if out["ok"] else "WARN")
+    return out
+
+
+def probe_browser(cfg, log, want_library=False, force_library=False):
+    """先探测飞牛 Chrome 浏览器 CDP 与 Epic 登录态；已登录且需要时顺手读取 Epic 账号库（订单历史）。"""
+    started = time.time()
+    login = default_login_view("unknown", "尚未检测")
+    result = {"login": login, "library": None, "browser": "", "library_attempted": False}
+    try:
+        ver = cdp_version()
+        browser_name = ver.get("Browser") or "Chrome"
+    except Exception as exc:  # noqa: BLE001
+        login.update({
+            "state": "unreachable",
+            "detail": f"无法连接 Chrome 浏览器 CDP（{cdp_base()}）：{exc}",
+            "hint": login_hint("unreachable"),
+            "checked_at": iso_local(),
+            "elapsed_s": round(time.time() - started, 1),
+        })
+        log(f"浏览器登录态探测：unreachable（{login['detail']}），耗时 {login['elapsed_s']}s", "WARN")
+        return result
+    result["browser"] = browser_name
+    tab, page = None, None
+    try:
+        tab = cdp_new_tab("about:blank")
+        page = Page(tab, log)
+        state_name, detail = check_login(page, cfg, log)
+        try:
+            snap = page.snapshot()
+        except Exception:  # noqa: BLE001
+            snap = {}
+        login.update({
+            "state": state_name,
+            "detail": detail,
+            "hint": login_hint(state_name),
+            "url": snap.get("href") or "",
+            "title": snap.get("title") or "",
+            "browser": browser_name,
+            "checked_at": iso_local(),
+        })
+        if state_name == "logged_in" and want_library:
+            if force_library or library_stale(cfg, load_library(cfg)):
+                raw = fetch_library_orders(page, cfg, log)
+                result["library"] = raw
+                result["library_attempted"] = True
+            else:
+                result["library"] = {"ok": True, "skipped": True, "items": [], "pages": 0, "error": "", "login_required": False}
+        log(f"浏览器登录态探测：{state_name}（{detail}），耗时 {round(time.time() - started, 1)}s",
+            "INFO" if state_name == "logged_in" else "WARN")
+    except Exception as exc:  # noqa: BLE001
+        log(f"浏览器登录态探测异常：{exc}", "WARN")
+        login.update({
+            "state": "unreachable",
+            "detail": f"打开 Epic 账号页失败：{exc}",
+            "hint": login_hint("unreachable"),
+            "browser": browser_name,
+            "checked_at": iso_local(),
+        })
+    finally:
+        if page is not None:
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if tab:
+            cdp_close_tab(tab.get("id"), log)
+    login["elapsed_s"] = round(time.time() - started, 1)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2167,22 +2521,32 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
             journal.finish("no_free_games", summary={"current": 0})
         return 0
 
+    library = load_library(cfg)
+    cache_marked = []
+    if not check_only:
+        cache_marked = apply_library_to_state(state, library, current, now)
+        if cache_marked:
+            log("Epic 账号库已拥有（跳过）: " + "、".join(g["title"] for g in cache_marked))
+            if journal:
+                journal.step("library_match", "Epic 账号库已拥有（跳过）: " + "、".join(g["title"] for g in cache_marked))
+
     pending = [g for g in current if not state.is_done(g)]
     done_already = [g for g in current if state.is_done(g)]
     if done_already:
-        log("本地记录已完成（跳过）: " + "、".join(g["title"] for g in done_already))
+        log("已完成（跳过）: " + "、".join(g["title"] for g in done_already))
         if journal:
-            journal.step("skip_done", "本地记录已完成（跳过）: " + "、".join(g["title"] for g in done_already))
+            journal.step("skip_done", "已完成（跳过）: " + "、".join(g["title"] for g in done_already))
 
-    results, failures = [], []
+    results = [] if check_only else [make_result(g, "already_owned", "已在 Epic 库中", "Epic 账号订单历史确认已拥有") for g in cache_marked]
+    failures = []
 
     if not pending:
         log("当前免费游戏均已完成，本次无需打开浏览器")
-        state.data["last_run"] = {"time": iso_local(now), "status": "all_done", "duration_s": round(time.time() - started, 1)}
+        state.data["last_run"] = {"time": iso_local(now), "status": "all_done", "results": results, "duration_s": round(time.time() - started, 1)}
         state.data["next_retry_ts"] = 0
         state.save()
         if journal:
-            journal.finish("all_done", summary={"current": len(current), "pending": 0})
+            journal.finish("all_done", summary={"current": len(current), "pending": 0, "library_owned": len(cache_marked)})
         return 0
 
     # ---- CDP / 浏览器 ----
@@ -2222,11 +2586,10 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
             journal.step("browser_tab", f"已通过 CDP 创建新标签页（about:blank）并连接")
         login_state, login_detail = check_login(page, cfg, log)
         log(f"Epic 登录态: {login_state}（{login_detail}）")
+        state.data["login"] = default_login_view(login_state, login_detail, checked_at=iso_local(), browser=browser_name)
         if journal:
             journal.step("login_check", f"Epic 登录态: {login_state}（{login_detail}）", page=page,
                          screenshot=True, level="warn" if login_state != "logged_in" else "info")
-        if check_only and not pending:
-            pass
         if login_state != "logged_in":
             reason_map = {
                 "not_logged_in": ("未登录 Epic 账号", "请在飞牛「Chrome 浏览器」里打开 https://www.epicgames.com 登录一次 Epic 账号"),
@@ -2262,6 +2625,55 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
                 journal.finish(login_state, summary={"failures": len(failures)}, error=reason)
             return 1
 
+        # 登录正常后再核对 Epic 账号库（订单历史）；缓存未过期则直接复用，避免重复探测
+        if not check_only and library_stale(cfg, library):
+            if journal:
+                journal.step("library_sync_start", "登录正常，正在核对 Epic 账号库（订单历史）…")
+            raw = fetch_library_orders(page, cfg, log)
+            if raw.get("ok"):
+                library = save_library_snapshot(
+                    cfg, raw.get("items") or [], pages=raw.get("pages") or 0, login_state=login_state
+                )
+                marked_now = apply_library_to_state(state, library, current, now)
+                if marked_now:
+                    log("Epic 账号库确认已在库（跳过领取）: " + "、".join(g["title"] for g in marked_now))
+                    if journal:
+                        journal.step("library_match", "Epic 账号库确认已在库（跳过领取）: " + "、".join(g["title"] for g in marked_now))
+                    results.extend(
+                        make_result(g, "already_owned", "已在 Epic 库中", "Epic 账号订单历史确认已拥有")
+                        for g in marked_now
+                    )
+                sync_msg = (
+                    f"Epic 账号库已同步：订单历史 {raw.get('pages') or 0} 页 / {len(raw.get('items') or [])} 条，"
+                    f"共 {library.get('count') or 0} 个条目；当前免费命中 {len(marked_now)} 个已在库"
+                )
+                log(sync_msg)
+                if journal:
+                    journal.step("library_sync", sync_msg)
+                pending = [g for g in current if not state.is_done(g)]
+                done_already = [g for g in current if state.is_done(g)]
+                state.save()
+                if not pending:
+                    log("Epic 账号库确认当前免费游戏均已在库，本次无需领取")
+                    state.data["last_run"] = {
+                        "time": iso_local(now), "status": "all_done",
+                        "results": [{k: r.get(k) for k in ("offer_id", "title", "status", "reason", "detail")} for r in results],
+                        "duration_s": round(time.time() - started, 1),
+                    }
+                    state.data["next_retry_ts"] = 0
+                    state.save()
+                    if journal:
+                        journal.finish("all_done", summary={
+                            "current": len(current), "pending": 0, "library_owned": len(marked_now),
+                        })
+                    return 0
+            else:
+                err = raw.get("error") or "读取 Epic 订单历史失败"
+                record_library_error(cfg, err)
+                log(f"Epic 账号库同步失败（继续按原流程领取）: {err}", "WARN")
+                if journal:
+                    journal.step("library_error", f"Epic 账号库同步失败（继续按原流程领取）: {err}", level="warn")
+
         if check_only:
             log("检查完成：CDP 可用、Epic 已登录、" + str(len(pending)) + " 个免费游戏待领取（--check 不实际领取）")
             state.data["last_run"] = {"time": iso_local(now), "status": "check_ok", "pending": len(pending), "duration_s": round(time.time() - started, 1)}
@@ -2282,6 +2694,11 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
                 res = make_result(g, "failed", "脚本异常", str(exc))
             results.append(res)
             state.record(g, res, now)
+            if res.get("status") in ("claimed", "already_owned"):
+                mark_library_owned(
+                    cfg, g, title=g.get("title") or "",
+                    source="app_claim" if res.get("status") == "claimed" else "checkout_already_owned",
+                )
             if res["status"] == "failed":
                 failures.append(res)
             state.save()

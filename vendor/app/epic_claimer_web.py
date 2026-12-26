@@ -142,20 +142,42 @@ def _round_matches(entry, game):
     return (not prev_end) or (not cur_end) or prev_end == cur_end
 
 
-def enrich_game(epic, state, game, now_ts, upcoming=False):
-    """给免费游戏条目附上「本软件是否已领取 / 失败原因 / 剩余时间」等状态字段。"""
+def enrich_game(epic, state, game, now_ts, upcoming=False, library=None):
+    """给免费游戏条目附上「本软件是否已领取 / 是否已在 Epic 库 / 失败原因 / 剩余时间」等状态字段。"""
     entry = (state.data.get("offers") or {}).get(game.get("offer_id") or "") or {}
     status = "pending"
     reason, detail, updated_at = "", "", ""
+    status_source = "none"
     if _round_matches(entry, game) and entry.get("status") in ("claimed", "already_owned", "failed", "unavailable_region"):
         status = entry["status"]
         reason, detail, updated_at = entry.get("reason") or "", entry.get("detail") or "", entry.get("updated_at") or ""
+        if status == "claimed":
+            status_source = "app"
+        elif status == "already_owned":
+            status_source = "library" if "订单历史" in detail else "local"
+        else:
+            status_source = "local"
+    in_library = False if upcoming else bool(library and epic.library_has(library, game))
+    library_checked_at = "" if upcoming else ((library or {}).get("synced_at") or "")
+    if not upcoming and in_library:
+        if status in ("pending", "failed", "missed", "unavailable_region"):
+            # Epic 账号库（订单历史）已拥有：不再显示待领取/失败/已错过，也无需再次走结算页
+            status = "already_owned"
+            status_source = "library"
+            reason, detail = "", ""
+            updated_at = library_checked_at
+        elif status == "already_owned" and status_source == "local":
+            # 历史本地记录已拥有，但当前账号库缓存也能确认：展示为账号库来源
+            status_source = "library"
+            updated_at = updated_at or library_checked_at
     end_epoch = game.get("end_epoch")
     start_epoch = game.get("start_epoch")
     if upcoming:
         status = "upcoming"
+        status_source = "none"
     elif status in ("pending", "failed") and end_epoch and float(end_epoch) < now_ts:
         status = "missed"
+        status_source = "none"
     item = {
         "offer_id": game.get("offer_id"),
         "namespace": game.get("namespace"),
@@ -171,6 +193,9 @@ def enrich_game(epic, state, game, now_ts, upcoming=False):
         "starts_in_seconds": max(0, int(float(start_epoch) - now_ts)) if start_epoch else None,
         "status": status,
         "status_text": STATUS_TEXT.get(status, status),
+        "status_source": status_source,
+        "in_library": in_library,
+        "library_checked_at": library_checked_at,
         "reason": reason,
         "detail": epic.truncate(detail, 200),
         "updated_at": updated_at,
@@ -191,6 +216,7 @@ class WebContext:
         self.runner = runner
         self.state_path = os.path.join(cfg.data_dir, "state.json")
         self.lock = threading.Lock()
+        self.probe_lock = threading.Lock()
         self.import_lock = threading.Lock()
         self.live_cache = {"ts": 0.0, "current": [], "upcoming": [], "error": "", "ok": False}
         self.agent_store = None
@@ -272,9 +298,86 @@ class WebContext:
             "webhook_special_configured": bool(special),
             "webhook_special_masked": self.epic.mask_secret(special),
             "cdp_base": self.epic.cdp_base(),
+            "library_cache_hours": max(0, cfg.int("LIBRARY_CACHE_HOURS", 6)),
             "country": cfg.get("COUNTRY", "CN"),
             "locale": cfg.get("LOCALE", "zh-CN"),
         }
+
+    def login_view(self, state):
+        raw = state.data.get("login")
+        if not isinstance(raw, dict) or not raw.get("state"):
+            raw = self.epic.default_login_view("unknown", "尚未检测")
+        else:
+            raw = dict(raw)
+            if not raw.get("hint"):
+                raw["hint"] = self.epic.login_hint(raw.get("state"))
+        raw["checked"] = bool(raw.get("checked_at"))
+        return raw
+
+    def library_view(self, state=None, library=None):
+        lib = library if library is not None else self.epic.load_library(self.cfg)
+        ttl = max(0, self.cfg.int("LIBRARY_CACHE_HOURS", 6))
+        synced_ts = float(lib.get("synced_ts") or 0)
+        return {
+            "synced_at": lib.get("synced_at") or "",
+            "synced_ts": synced_ts,
+            "age_seconds": max(0, int(time.time() - synced_ts)) if synced_ts else None,
+            "stale": self.epic.library_stale(self.cfg, lib),
+            "cache_hours": ttl,
+            "count": int(lib.get("count") or 0),
+            "pages": int(lib.get("pages") or 0),
+            "source": lib.get("source") or "",
+            "last_error": lib.get("last_error") or "",
+            "last_attempt_at": lib.get("last_attempt_at") or "",
+            "has_data": synced_ts > 0,
+        }
+
+    def _account_probe(self, force_library=False):
+        """探测 Chrome CDP → Epic 登录态 →（已登录且需要时）同步 Epic 账号库订单历史。"""
+        with self.probe_lock:
+            res = self.epic.probe_browser(self.cfg, self.log, want_library=True, force_library=force_library)
+            login = res.get("login") or self.epic.default_login_view("unknown", "尚未检测")
+            raw = res.get("library") if res.get("library_attempted") else None
+            library_synced, library_error = False, ""
+            now = self.epic.now_local()
+            with self.lock:
+                state = self.load_state()
+                state.data["login"] = login
+                if raw is not None:
+                    if raw.get("ok"):
+                        lib = self.epic.save_library_snapshot(
+                            self.cfg, raw.get("items") or [], pages=raw.get("pages") or 0,
+                            login_state=login.get("state") or "logged_in",
+                        )
+                        last = state.data.get("last_offers") or {}
+                        marked = self.epic.apply_library_to_state(state, lib, last.get("current") or [], now)
+                        library_synced = True
+                        self.log(
+                            f"Web 账号库同步完成：订单历史 {raw.get('pages') or 0} 页 / {len(raw.get('items') or [])} 条，"
+                            f"共 {lib.get('count') or 0} 个条目，当前免费命中 {len(marked)} 个已在库"
+                        )
+                    else:
+                        library_error = raw.get("error") or "读取 Epic 账号库失败"
+                        self.epic.record_library_error(self.cfg, library_error)
+                        self.log(f"Web 账号库同步失败：{library_error}", "WARN")
+                elif login.get("state") != "logged_in":
+                    library_error = "需要先登录 Epic 账号，才能核对账号库"
+                state.save()
+            return {
+                "ok": True,
+                "login": login,
+                "library": self.library_view(),
+                "library_synced": library_synced,
+                "library_error": library_error,
+                "browser": res.get("browser") or "",
+            }
+
+    def api_login_check(self, payload=None):
+        payload = payload or {}
+        return 200, self._account_probe(force_library=bool(payload.get("force_library")))
+
+    def api_library_sync(self, payload=None):
+        return 200, self._account_probe(force_library=True)
 
     def schedule_view(self, state):
         epic = self.epic
@@ -299,9 +402,10 @@ class WebContext:
     def api_overview(self):
         state = self.load_state()
         now_ts = time.time()
+        library = self.epic.load_library(self.cfg)
         cur, up, source, live_error = self.free_games(state)
-        current = [enrich_game(self.epic, state, g, now_ts) for g in cur]
-        upcoming = [enrich_game(self.epic, state, g, now_ts, upcoming=True) for g in up]
+        current = [enrich_game(self.epic, state, g, now_ts, library=library) for g in cur]
+        upcoming = [enrich_game(self.epic, state, g, now_ts, upcoming=True, library=library) for g in up]
         counts = {
             "current": len(current),
             "claimed": sum(1 for g in current if g["status"] in CLAIMED_LIKE),
@@ -332,27 +436,32 @@ class WebContext:
             "counts": counts,
             "last_run": self.lean_last_run(state),
             "manual": state.data.get("manual") or {},
+            "login": self.login_view(state),
+            "library": self.library_view(state, library),
             "latest_journal": latest_journal,
         }
 
     def api_history_free(self, limit=200):
         state = self.load_state()
         now_ts = time.time()
+        library = self.epic.load_library(self.cfg)
         items = []
         for key, it in (state.data.get("offers_seen") or {}).items():
             game = dict(it)
             # 历史条目里用不到「即将免费」状态：按开始/结束时间与本地记录判断
             start_epoch = game.get("start_epoch")
             upcoming = bool(start_epoch and float(start_epoch) > now_ts)
-            row = enrich_game(self.epic, state, game, now_ts, upcoming=upcoming)
+            row = enrich_game(self.epic, state, game, now_ts, upcoming=upcoming, library=library)
             row["key"] = key
             items.append(row)
         items.sort(key=lambda r: (r.get("end_epoch") or r.get("start_epoch") or 0), reverse=True)
         total = len(items)
-        return {"ok": True, "total": total, "limit": limit, "items": items[:limit]}
+        return {"ok": True, "total": total, "limit": limit, "items": items[:limit],
+                "library": self.library_view(state, library)}
 
     def api_history_claimed(self):
         state = self.load_state()
+        library = self.epic.load_library(self.cfg)
         seen = {}
         for it in (state.data.get("offers_seen") or {}).values():
             if it.get("offer_id") and not seen.get(it["offer_id"]):
@@ -371,6 +480,9 @@ class WebContext:
                 "status_text": "新领取" if st == "claimed" else "当时已在库",
                 "time": h.get("time") or "",
                 "promo_end": h.get("promo_end") or "",
+                "in_library": self.epic.library_has(library, {
+                    "offer_id": h.get("offer_id"), "namespace": info.get("namespace") or "",
+                }),
             })
         return {"ok": True, "total": len(items), "items": items}
 
@@ -526,6 +638,7 @@ class WebContext:
         int_field("heartbeat_interval_min", "HEARTBEAT_INTERVAL_MIN", 1, 1440, "心跳间隔（分钟）")
         int_field("claim_timeout", "CLAIM_TIMEOUT", 20, 600, "下单等待超时（秒）")
         int_field("page_timeout", "PAGE_TIMEOUT", 10, 300, "页面加载超时（秒）")
+        int_field("library_cache_hours", "LIBRARY_CACHE_HOURS", 0, 168, "账号库缓存时长（小时）")
         bool_fields = (
             ("notify_success", "NOTIFY_SUCCESS", "领取成功通知"),
             ("notify_failure", "NOTIFY_FAILURE", "领取失败通知"),
@@ -908,6 +1021,12 @@ def make_handler(ctx):
                         return self._json(code, payload)
                     if path == "/api/session/import":
                         code, payload = ctx.api_session_import(body)
+                        return self._json(code, payload)
+                    if path == "/api/login/check":
+                        code, payload = ctx.api_login_check(body)
+                        return self._json(code, payload)
+                    if path == "/api/library/sync":
+                        code, payload = ctx.api_library_sync(body)
                         return self._json(code, payload)
                     if path == "/api/settings":
                         code, payload = ctx.api_settings_save(body)

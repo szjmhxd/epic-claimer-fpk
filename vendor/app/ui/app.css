@@ -460,6 +460,23 @@ a { color: var(--accent-text); }
 .notice { display: flex; gap: var(--space-2); align-items: flex-start; margin-top: var(--space-3); font-size: var(--text-footnote); line-height: 18px; color: var(--warn-text); }
 .notice svg { width: 16px; height: 16px; flex-shrink: 0; margin-top: 1px; }
 
+/* 浏览器登录态 / Epic 账号库卡 */
+.account-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
+.account-main { flex: 1 1 220px; min-width: 0; }
+.account-card .account-label { margin: 0 0 4px; font-weight: 500; }
+.account-status-line { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.account-status-line .tag { white-space: normal; }
+.account-card .account-detail { margin: 6px 0 0; color: var(--label-2); overflow-wrap: anywhere; }
+.account-card .account-error { display: flex; align-items: flex-start; gap: 6px; margin: 6px 0 0; color: var(--bad-text); font-size: var(--text-caption-1); line-height: 16px; overflow-wrap: anywhere; }
+.account-card .account-note { display: flex; align-items: flex-start; gap: 6px; margin: 6px 0 0; color: var(--warn-text); font-size: var(--text-caption-1); line-height: 16px; overflow-wrap: anywhere; }
+.account-error svg, .account-note svg { width: 14px; height: 14px; flex-shrink: 0; margin-top: 1px; }
+.account-steps { margin: var(--space-2) 0 0; padding-left: 1.25rem; display: flex; flex-direction: column; gap: 4px; }
+.account-steps li { color: var(--label-2); overflow-wrap: anywhere; }
+.account-divider { height: 1px; background: var(--separator); margin: var(--space-3) 0; }
+.history-library-note { display: flex; align-items: flex-start; gap: 6px; margin: 0 0 var(--space-3); color: var(--label-2); overflow-wrap: anywhere; }
+.history-library-note .spinner { width: 14px; height: 14px; margin-top: 2px; }
+.history-library-note.is-warn { color: var(--warn-text); }
+
 /* ---------- 限免游戏卡 ---------- */
 .game-card {
   background: var(--bg-cell);

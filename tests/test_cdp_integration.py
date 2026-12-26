@@ -63,6 +63,8 @@ class MockSite:
     def __init__(self):
         self.login_ok = True
         self.mode = "happy"          # happy / no_button
+        self.orders = []
+        self.purchase_hits = 0
         self.webhook_payloads = []
         # 固定免费窗口（服务启动时刻 ±），保证同一场活动多次请求的 endDate 一致
         base_now = datetime.now(timezone.utc)
@@ -108,7 +110,10 @@ class MockSite:
                     return self._send(200, "<html><body><h1>Epic 账号设置</h1><p>已登录的模拟账号，这里是一段足够长的账号页面文本用于判定登录态。</p></body></html>")
                 if u.path == "/id/login":
                     return self._send(200, "<html><body><h1>登录 Epic Games</h1><form>请登录您的账号</form></body></html>")
+                if u.path == "/account/v2/payment/ajaxGetOrderHistory":
+                    return self._send(200, json.dumps({"orders": site.orders, "nextPageToken": ""}), "application/json")
                 if u.path == "/purchase":
+                    site.purchase_hits += 1
                     qs = parse_qs(u.query)
                     if "offers" not in qs:
                         return self._send(400, "missing offers")
@@ -225,20 +230,24 @@ class CdpIntegrationTests(unittest.TestCase):
         cls.chrome = ChromeCDP(CHROME)
         cls.chrome.start()
         base = f"http://127.0.0.1:{cls.site.port}"
-        cls._orig = (epic.FREE_GAMES_API, epic.EPIC_ACCOUNT_URL, epic.PURCHASE_URL_TEMPLATE)
+        cls._orig = (epic.FREE_GAMES_API, epic.EPIC_ACCOUNT_URL, epic.EPIC_ORDER_HISTORY_URL, epic.PURCHASE_URL_TEMPLATE)
         epic.FREE_GAMES_API = base + "/freeGamesPromotions"
         epic.EPIC_ACCOUNT_URL = base + "/account/personal"
+        epic.EPIC_ORDER_HISTORY_URL = base + "/account/v2/payment/ajaxGetOrderHistory"
         epic.PURCHASE_URL_TEMPLATE = base + "/purchase?offers=1-{namespace}-{offer_id}"
 
     @classmethod
     def tearDownClass(cls):
-        epic.FREE_GAMES_API, epic.EPIC_ACCOUNT_URL, epic.PURCHASE_URL_TEMPLATE = cls._orig
+        (epic.FREE_GAMES_API, epic.EPIC_ACCOUNT_URL, epic.EPIC_ORDER_HISTORY_URL,
+         epic.PURCHASE_URL_TEMPLATE) = cls._orig
         cls.chrome.stop()
         cls.site.stop()
 
     def setUp(self):
         self.site.login_ok = True
         self.site.mode = "happy"
+        self.site.orders = []
+        self.site.purchase_hits = 0
         self.site.webhook_payloads.clear()
         self.tmp = tempfile.mkdtemp(prefix="epic-claimer-it-")
         cfg = epic.Config.load(self.tmp)
@@ -311,7 +320,8 @@ class CdpIntegrationTests(unittest.TestCase):
                             for f in debug_files), debug_files)
         self.assertTrue(str(entry.get("debug_screenshot", "")).endswith("-fail.png"))
         txt_name = [f for f in debug_files if f.endswith("-fail.txt")][0]
-        txt = open(os.path.join(self.tmp, "debug", txt_name), encoding="utf-8").read()
+        with open(os.path.join(self.tmp, "debug", txt_name), encoding="utf-8") as fh:
+            txt = fh.read()
         self.assertIn("--- diagnose ---", txt)
         self.assertIn("iframe", txt.lower())
         self.assertEqual(len(self.site.webhook_payloads), 1)
@@ -352,6 +362,28 @@ class CdpIntegrationTests(unittest.TestCase):
         self.assertEqual(rc, 0, entry)
         self.assertEqual(entry["status"], "claimed", entry)
         self.assertEqual(len(self.site.webhook_payloads), 1)
+
+    def test_9_order_history_library_skips_checkout(self):
+        # Epic 账号订单历史里已有当前免费游戏 → 不再打开结算页，直接记 already_owned / 已在库
+        self.site.orders = [{
+            "orderId": "mock-order-1",
+            "orderType": "PURCHASE",
+            "items": [{"offerId": "offer-mock-1", "namespace": "ns-mock-1", "description": "Mock Free Game"}],
+        }]
+        rc, st = self._run()
+        entry = st.data["offers"]["offer-mock-1"]
+        self.assertEqual(rc, 0, entry)
+        self.assertEqual(entry["status"], "already_owned", entry)
+        self.assertIn("订单历史", entry["detail"])
+        self.assertEqual(self.site.purchase_hits, 0, "已在库的游戏不应再打开结算页")
+        self.assertEqual(self.site.webhook_payloads, [])
+        lib = epic.load_library(self.cfg)
+        self.assertIn("offer-mock-1", lib["offers"])
+        self.assertGreater(int(lib.get("synced_ts") or 0), 0)
+        # 第二轮：本地已完成 + 账号库缓存命中 → 不再打开浏览器
+        rc2, st2 = self._run()
+        self.assertEqual(rc2, 0)
+        self.assertEqual(st2.data["last_run"]["status"], "all_done")
 
     def test_6_import_cookies_injects_into_chrome(self):
         # 真实 Chrome：import_cookies 把导出的 Epic Cookie 写入浏览器 Cookie 存储（verify=False 不访问外网）

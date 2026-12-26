@@ -52,6 +52,21 @@
     check_ok: '检查正常'
   };
 
+  var LOGIN_META = {
+    unchecked: { text: '尚未检测', cls: 'is-muted', icon: 'clock' },
+    logged_in: { text: '已登录 Epic', cls: 'is-ok', icon: 'checkCircle' },
+    not_logged_in: { text: '未登录 Epic', cls: 'is-bad', icon: 'alert' },
+    security_check: { text: '被安全验证拦截', cls: 'is-bad', icon: 'alert' },
+    unreachable: { text: '连不上 Chrome 浏览器', cls: 'is-bad', icon: 'alert' },
+    unknown: { text: '无法确认登录状态', cls: 'is-warn', icon: 'alert' }
+  };
+
+  var ACCOUNT_STEPS = [
+    '在飞牛应用中心打开「Chrome 浏览器」，访问 https://www.epicgames.com 登录 Epic 账号，并保留至少一个标签页不要关闭。',
+    '如果登录验证过不去，到「设置 → Epic 登录态」从 Edge / Ego 导入已登录 Cookie，再回到这里重新检测。',
+    '点「重新检测登录状态」；确认已登录后会自动核对 Epic 账号库（订单历史），之后只在缓存过期时再次探测。'
+  ];
+
   var EVENT_TEXT = {
     claim_success: '领取成功',
     claim_failed: '领取失败',
@@ -65,6 +80,8 @@
     run_start: '开始运行', free_games: '获取免费列表', free_games_error: '获取免费列表失败',
     skip_done: '跳过已完成', cdp_connected: 'CDP 已连接', cdp_error: 'CDP 连接失败',
     browser_tab: '创建标签页', login_check: '检查登录态',
+    library_match: '账号库已有', library_sync_start: '核对账号库', library_sync: '账号库已同步',
+    library_error: '账号库同步失败',
     claim_start: '开始处理游戏', open_checkout: '打开结算页',
     toggle_agree: '勾选同意条款', toggle_agree_after: '勾选后页面',
     button_disabled: '按钮暂不可用', button_ready: '下单按钮可点击',
@@ -114,6 +131,10 @@
     },
     loading: {},
     errors: {},
+    loginProbing: false,
+    librarySyncing: false,
+    loginProbeError: '',
+    libraryError: '',
     historySeg: 'free',
     historyQuery: '',
     settingsDirty: false,
@@ -538,6 +559,168 @@
     );
   }
 
+  // ----- 浏览器登录态 / Epic 账号库 -----
+  function loginCheckedAt(login) {
+    if (login.checked_at) {
+      var d = parseIso(login.checked_at);
+      if (d) return fmtClock(d) + ' 检测';
+    }
+    return '尚未检测';
+  }
+
+  function accountCard(o) {
+    var login = (o && o.login) || {};
+    var lib = (o && o.library) || {};
+    var probing = !!state.loginProbing;
+    var syncing = !!state.librarySyncing;
+    var stateName = login.state || 'unknown';
+    var meta = LOGIN_META[login.checked ? stateName : 'unchecked'] || LOGIN_META.unknown;
+    if (probing) meta = { text: '正在检测…', cls: 'is-info', icon: 'clock' };
+
+    var statusBits = [];
+    statusBits.push(el('span', { class: 'tag ' + meta.cls },
+      probing ? el('span', { class: 'spinner' }) : icon(meta.icon),
+      el('span', { text: meta.text })));
+    if (!probing && login.checked) {
+      var checkedText = loginCheckedAt(login);
+      if (login.elapsed_s) checkedText += ' · 耗时 ' + (Math.round(Number(login.elapsed_s) * 10) / 10) + ' 秒';
+      statusBits.push(el('span', { class: 't-footnote t-secondary', text: checkedText }));
+    }
+    var loginMain = el('div', { class: 'account-main' },
+      el('p', { class: 't-footnote t-secondary account-label', text: '浏览器登录状态' }),
+      el('div', { class: 'account-status-line' }, statusBits),
+      (!probing && login.detail) ? el('p', { class: 't-caption-1 t-secondary account-detail', text: login.detail }) : null,
+      probing ? el('p', { class: 't-caption-1 t-secondary account-detail', text: '正在向飞牛 Chrome 浏览器询问登录态' + (lib.has_data ? '；账号库在未过期时会直接复用缓存。' : '，登录正常后会一并核对 Epic 账号库，首次约 5–15 秒。') }) : null
+    );
+    var loginBtn = el('button', {
+      type: 'button', class: 'btn btn--tinted btn--compact', disabled: probing || syncing,
+      onclick: function () { probeAccount(); }
+    }, probing ? el('span', { class: 'spinner' }) : icon('refresh'), probing ? '检测中…' : '重新检测登录');
+
+    var card = el('section', { class: 'card account-card', 'aria-label': '浏览器登录状态与 Epic 账号库' },
+      el('div', { class: 'account-row' }, loginMain, loginBtn)
+    );
+
+    if (!probing && stateName !== 'logged_in') {
+      if (login.hint) {
+        card.appendChild(el('div', { class: 'notice' }, icon(login.checked ? 'alert' : 'info'), el('span', { text: login.hint })));
+      }
+      if (login.checked) {
+        card.appendChild(el('ol', { class: 'account-steps' }, ACCOUNT_STEPS.map(function (text) {
+          return el('li', { class: 't-footnote t-secondary', text: text });
+        })));
+      }
+    }
+    if (state.loginProbeError) {
+      card.appendChild(el('div', { class: 'notice' }, icon('alert'), el('span', { text: '检测失败：' + state.loginProbeError + '，请确认应用服务正常后重试。' })));
+    }
+
+    // 账号库（订单历史）缓存状态
+    var libHas = !!lib.has_data;
+    var loginBlocked = !probing && !!login.checked && stateName !== 'logged_in';
+    var libTag;
+    if (syncing) {
+      libTag = el('span', { class: 'tag is-info' }, el('span', { class: 'spinner' }), el('span', { text: '正在核对账号库…' }));
+    } else if (!libHas) {
+      libTag = el('span', { class: 'tag is-muted' }, icon('clock'), el('span', { text: '尚未同步' }));
+    } else if (loginBlocked) {
+      libTag = el('span', { class: 'tag is-warn' }, icon('clock'), el('span', { text: '缓存可用 · 需登录刷新' }));
+    } else if (lib.stale) {
+      libTag = el('span', { class: 'tag is-warn' }, icon('clock'), el('span', { text: '缓存已过期' }));
+    } else {
+      libTag = el('span', { class: 'tag is-ok' }, icon('checkCircle'), el('span', { text: '已同步' }));
+    }
+    var libMeta = [];
+    if (libHas) {
+      libMeta.push('上次同步 ' + fmtDateTime(lib.synced_at));
+      libMeta.push('共 ' + (lib.count || 0) + ' 个条目');
+      if (lib.cache_hours) libMeta.push(lib.cache_hours + ' 小时内复用缓存');
+      if (lib.source === 'epic_account_orders') libMeta.push('来源：Epic 订单历史');
+    } else if (!syncing) {
+      libMeta.push('登录正常后会自动读取 Epic 账号订单历史，核对当前与历史免费游戏是否已在库');
+    }
+    var libError = state.libraryError || lib.last_error || '';
+    var libErrorIsLogin = loginBlocked && libError.indexOf('登录') >= 0;
+    var libMain = el('div', { class: 'account-main' },
+      el('p', { class: 't-footnote t-secondary account-label', text: 'Epic 账号库（免费游戏核对）' }),
+      el('div', { class: 'account-status-line' }, libTag),
+      libMeta.length ? el('p', { class: 't-caption-1 t-secondary account-detail', text: libMeta.join(' · ') }) : null,
+      libError ? el('p', { class: 't-caption-1 ' + (libErrorIsLogin ? 'account-note' : 'account-error') },
+        icon(libErrorIsLogin ? 'info' : 'alert'), el('span', { text: libError })) : null
+    );
+    var libBtn = el('button', {
+      type: 'button', class: 'btn btn--tinted btn--compact', disabled: probing || syncing,
+      onclick: function () { syncLibrary(); }
+    }, syncing ? el('span', { class: 'spinner' }) : icon('refresh'), syncing ? '刷新中…' : '刷新账号库');
+
+    card.appendChild(el('div', { class: 'account-divider' }));
+    card.appendChild(el('div', { class: 'account-row' }, libMain, libBtn));
+    return card;
+  }
+
+  function setAccountResult(res) {
+    if (!res) return;
+    if (state.data.overview) {
+      if (res.login) state.data.overview.login = res.login;
+      if (res.library) state.data.overview.library = res.library;
+    }
+    if (res.library_synced) state.libraryError = '';
+    else if (res.library_error) state.libraryError = res.library_error;
+    else state.libraryError = '';
+  }
+
+  function refreshAccountViews() {
+    var jobs = [fetchEndpoint('overview').then(function (o) {
+      state.data.overview = o;
+      syncClock(o);
+    }).catch(function () { /* 保留已有概览，下面按当前状态渲染 */ })];
+    if (state.data.historyFree || state.tab === 'history') {
+      jobs.push(fetchEndpoint('historyFree').then(function (h) {
+        state.data.historyFree = h;
+      }).catch(function () {}));
+    }
+    return Promise.all(jobs);
+  }
+
+  function renderAfterAccountChange() {
+    if (state.tab === 'free') renderFree();
+    else if (state.tab === 'history') renderHistory();
+    else renderShell();
+  }
+
+  function probeAccount() {
+    if (state.loginProbing || state.librarySyncing) return;
+    state.loginProbing = true;
+    state.loginProbeError = '';
+    state.libraryError = '';
+    renderAfterAccountChange();
+    api('login/check', { method: 'POST', body: {} }).then(function (res) {
+      setAccountResult(res);
+      return refreshAccountViews();
+    }).catch(function (err) {
+      state.loginProbeError = err.message || '检测浏览器登录态失败';
+    }).then(function () {
+      state.loginProbing = false;
+      renderAfterAccountChange();
+    });
+  }
+
+  function syncLibrary() {
+    if (state.loginProbing || state.librarySyncing) return;
+    state.librarySyncing = true;
+    state.libraryError = '';
+    renderAfterAccountChange();
+    api('library/sync', { method: 'POST', body: {} }).then(function (res) {
+      setAccountResult(res);
+      return refreshAccountViews();
+    }).catch(function (err) {
+      state.libraryError = err.message || '刷新账号库失败';
+    }).then(function () {
+      state.librarySyncing = false;
+      renderAfterAccountChange();
+    });
+  }
+
   // ----- 免费页 -----
   function renderFree() {
     var view = $('#view');
@@ -546,6 +729,9 @@
     syncClock(o);
     var out = [];
     var c = o.counts || {};
+
+    // 首先展示浏览器登录态与 Epic 账号库（进入页面即自动探测）
+    out.push(accountCard(o));
 
     // 概览卡
     var headline;
@@ -628,11 +814,20 @@
     if (g.reason && (g.status === 'failed' || g.status === 'unavailable_region')) {
       statusLines.push(el('small', { text: '原因：' + g.reason + (g.detail ? '（' + g.detail + '）' : '') }));
     } else if (g.status === 'claimed') {
-      statusLines.push(el('small', { text: '已由本软件领取' + (g.updated_at ? '，更新于 ' + fmtDateTime(g.updated_at) : '') }));
+      var claimedLine = '已由本软件领取';
+      if (g.in_library) claimedLine += '，Epic 账号库已确认';
+      if (g.updated_at) claimedLine += '（更新于 ' + fmtDateTime(g.updated_at) + '）';
+      statusLines.push(el('small', { text: claimedLine }));
     } else if (g.status === 'already_owned') {
-      statusLines.push(el('small', { text: '账号里已有这款游戏，无需再领' + (g.updated_at ? '（' + fmtDateTime(g.updated_at) + ' 确认）' : '') }));
+      if (g.status_source === 'library') {
+        statusLines.push(el('small', { text: 'Epic 账号库（订单历史）里已有这款游戏，无需再领' + (g.library_checked_at ? ' · 同步于 ' + fmtDateTime(g.library_checked_at) : '') }));
+      } else {
+        statusLines.push(el('small', { text: '账号里已有这款游戏，无需再领' + (g.updated_at ? '（' + fmtDateTime(g.updated_at) + ' 确认）' : '') }));
+      }
     } else if (g.status === 'pending') {
-      statusLines.push(el('small', { text: '还没领取，会在下一次自动检查或点击「立即领取」时尝试' }));
+      var pendingLine = '还没领取，会在下一次自动检查或点击「立即领取」时尝试';
+      if (g.in_library === false && g.library_checked_at) pendingLine = '当前 Epic 账号库（订单历史）里没有找到，会在下一次自动检查或点击「立即领取」时尝试';
+      statusLines.push(el('small', { text: pendingLine }));
     } else if (g.status === 'unavailable_region') {
       statusLines.push(el('small', { text: '当前商店区域（' + ((state.data.overview && state.data.overview.config && state.data.overview.config.country) || 'CN') + '）无法领取该游戏' }));
     }
@@ -657,12 +852,27 @@
         )),
       g.start_epoch && g.end_epoch ? bar : null,
       el('div', { class: 'game-foot' },
-        el('span', { class: 't-caption-1', text: g.claimed_by_app ? '本次领取来源：本应用' : (g.status === 'claimed' || g.status === 'already_owned' ? '状态来源：本地领取记录' : '状态来源：等待领取') }),
+        el('span', { class: 't-caption-1', text: gameSourceText(g) }),
         el('a', { class: 'btn btn--plain btn--compact', href: g.store_url || 'https://store.epicgames.com/zh-CN/free-games', target: '_blank', rel: 'noopener noreferrer' }, '在 Epic 查看', icon('external'))
       )
     );
 
     return el('article', { class: 'game-card', dataset: { offer: g.offer_id || '' } }, cover, body);
+  }
+
+  function gameSourceText(g) {
+    if (g.claimed_by_app) return '本次领取来源：本软件' + (g.in_library ? ' · Epic 账号库已确认' : '');
+    if (g.status === 'already_owned') {
+      if (g.status_source === 'library') return '状态来源：Epic 账号库（订单历史）';
+      return '状态来源：本地领取记录';
+    }
+    if (g.status === 'failed') {
+      return (g.in_library === false && g.library_checked_at) ? '状态来源：Epic 账号库未找到，领取失败' : '状态来源：领取失败';
+    }
+    if (g.in_library === false && g.library_checked_at && (g.status === 'pending' || g.status === 'missed')) {
+      return '状态来源：Epic 账号库未找到，待领取';
+    }
+    return '状态来源：等待领取';
   }
 
   function historyRow(g, mode) {
@@ -686,6 +896,8 @@
     }
     var subParts = [fmtRange(g.start, g.end)];
     if (g.reason && (g.status === 'failed' || g.status === 'unavailable_region')) subParts.push('原因：' + g.reason);
+    if (g.status === 'already_owned' && g.status_source === 'library') subParts.push('Epic 账号库已确认');
+    else if (g.library_checked_at && g.in_library === false && g.status !== 'claimed' && g.status !== 'already_owned' && g.status !== 'upcoming') subParts.push('Epic 账号库未找到');
     return el('div', { class: 'list-row' },
       thumb(g),
       el('div', { class: 'row-main' },
@@ -718,6 +930,25 @@
     var hf = state.data.historyFree, hc = state.data.historyClaimed;
     if (!hf && !hc) { renderView(); return; }
     var out = [];
+
+    if (state.loginProbing || state.librarySyncing) {
+      out.push(el('p', { class: 'history-library-note t-footnote t-secondary' },
+        el('span', { class: 'spinner' }), el('span', { text: '正在核对浏览器登录态与 Epic 账号库…' })));
+    } else {
+      var ov = state.data.overview || {};
+      var login = ov.login || {};
+      var lib = (hf && hf.library) || ov.library || {};
+      if (lib.has_data) {
+        var noteText = '「已领取 / 已在库」已与 Epic 账号库核对 · 上次同步 ' + fmtDateTime(lib.synced_at) + '（' + (lib.count || 0) + ' 个条目）';
+        if (lib.stale) noteText += ' · 缓存已过期，可在「免费」页刷新';
+        out.push(el('p', { class: 'history-library-note t-footnote t-secondary', text: noteText }));
+      } else if (login.checked && login.state === 'logged_in') {
+        out.push(el('p', { class: 'history-library-note t-footnote t-secondary', text: '尚未同步 Epic 账号库；当前领取状态仅来自本地记录，可在「免费」页刷新账号库。' }));
+      }
+      if (login.checked && login.state !== 'logged_in') {
+        out.push(el('p', { class: 'history-library-note t-footnote is-warn', text: '浏览器登录态：' + ((LOGIN_META[login.state] || LOGIN_META.unknown).text) + '；历史页「已领取」仅来自本地记录，请到「免费」页查看登录指引。' }));
+      }
+    }
 
     var seg = el('div', { class: 'segmented', role: 'group', 'aria-label': '历史类型' },
       el('button', { type: 'button', 'aria-pressed': state.historySeg === 'free' ? 'true' : 'false', onclick: function () { state.historySeg = 'free'; renderHistory(); } }, '免费记录 (' + (hf ? hf.total : 0) + ')'),
@@ -1413,6 +1644,7 @@
     out.push(el('div', { class: 'list' },
       formRow('set-page-timeout', '页面加载超时（秒）', '等待 Epic 结算页打开的最长时间（10–300）', numberInput('set-page-timeout', s.page_timeout, 10, 300)),
       formRow('set-claim-timeout', '下单等待超时（秒）', '点击下单后等待成功提示的最长时间（20–600）', numberInput('set-claim-timeout', s.claim_timeout, 20, 600)),
+      formRow('set-library-cache', '账号库缓存时长（小时）', '登录后读取 Epic 订单历史核对是否已在库，期限内复用 library.json 不重复探测；0 表示每次刷新（0–168）', numberInput('set-library-cache', s.library_cache_hours, 0, 168)),
       el('div', { class: 'form-static' },
         el('div', { class: 'static-label' }, el('span', { text: '试运行（DRY_RUN）' }), el('small', { text: '只走到下单按钮，不真正点击下单，用于测试流程' })),
         switchControl('set-dry-run', '试运行（不真正点击下单）', !!s.dry_run)),
@@ -1543,6 +1775,7 @@
     heartbeat_interval_min: 'set-heartbeat-interval',
     claim_timeout: 'set-claim-timeout',
     page_timeout: 'set-page-timeout',
+    library_cache_hours: 'set-library-cache',
     webhook_url: 'set-webhook',
     webhook_special_url: 'set-webhook-special'
   };
@@ -1619,6 +1852,7 @@
       heartbeat_interval_min: readNumber('set-heartbeat-interval'),
       claim_timeout: readNumber('set-claim-timeout'),
       page_timeout: readNumber('set-page-timeout'),
+      library_cache_hours: readNumber('set-library-cache'),
       notify_success: isOn('set-notify-success'),
       notify_failure: isOn('set-notify-failure'),
       notify_login_lost: isOn('set-notify-login-lost'),
@@ -1693,6 +1927,7 @@
     });
     switchTab(tabFromHash(), true);
     if (state.tab !== 'free') loadTab('free', true); // 预取概览，供历史/通知页侧边栏和工具栏使用
+    probeAccount(); // 进入页面先探测 Chrome 浏览器登录态；已登录且账号库缓存过期时顺带同步账号库
     setInterval(refreshSilently, REFRESH_MS);
     setInterval(tickCountdown, TICK_MS);
     // 通知页正在运行领取时，每 3 秒刷新运行轨迹，实时看到每一步与截图

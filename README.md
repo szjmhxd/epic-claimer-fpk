@@ -1,6 +1,6 @@
 # Epic 免费游戏领取（epic-claimer）for 飞牛 fnOS
 
-原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（与「摄像头回放台」「飞牛小管家」一样接入**飞牛统一网关**：管理界面只走 Unix Socket、**不监听页面 TCP 端口、不需要访问令牌**，登录态由飞牛统一校验；桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面打开」可在浏览器新标签页独立打开），新增每次运行的**步骤轨迹日志与逐步截图**，以及可选的 **Agent API 临时高权限 Key**（仅存在有效 Key 时监听 `8640` 端口，供 Agent 实时监控状态、轨迹、截图并触发领取），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
+原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（与「摄像头回放台」「飞牛小管家」一样接入**飞牛统一网关**：管理界面只走 Unix Socket、**不监听页面 TCP 端口、不需要访问令牌**，登录态由飞牛统一校验；桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面打开」可在浏览器新标签页独立打开）。进入页面会自动探测飞牛 Chrome 浏览器 CDP 与 Epic 登录态并展示登录指引，登录正常时读取 Epic 账号订单历史核对当前 / 历史免费游戏是否已在库并缓存到 `library.json`（减少重复探测）；另带每次运行的**步骤轨迹日志与逐步截图**，以及可选的 **Agent API 临时高权限 Key**（仅存在有效 Key 时监听 `8640` 端口，供 Agent 实时监控状态、轨迹、截图并触发领取），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
 
 > 核心思路：Epic 公开的免费游戏接口拿列表 → 通过 CDP 复用飞牛应用中心「Chrome 浏览器」（fygo-browser）里**已登录的 Epic 会话** → 打开官方 0 元结算页点击「下订单 / Place Order」→ 轮询订单结果 → 失败写日志并发 Webhook Hub 通知。
 
@@ -20,10 +20,10 @@
 
 | 页面 | 能做什么 |
 | --- | --- |
-| **免费** | 当前限免卡片（封面、**是否已领取**、失败原因、**免费时间窗口与剩余倒计时 + 剩余进度条**、在 Epic 查看）、**即将免费**列表、下次自动检查时间与失败重试时间；工具栏 **立即领取**（手动触发守护进程执行并自动刷新结果） |
-| **历史** | **历史免费游戏**（每次检查累计的免费场次，含历史状态，可按名称筛选）与 **本软件领取过的游戏列表**（新领取 / 当时已在库，按领取时间倒序） |
+| **免费** | 顶部**账号卡**：**浏览器登录状态**（已登录 Epic / 未登录 Epic / 被安全验证 / 浏览器不可达，含检测时间、耗时与登录指引，未登录时给出步骤并可点「重新检测登录」自动探测）与 **Epic 账号库（免费游戏核对）**（显示上次同步时间、条目数、缓存小时数、来源与错误，可点「刷新账号库」）；当前限免卡片（封面、**是否已领取 / 已在库**、状态来源、失败原因、**免费时间窗口与剩余倒计时 + 剩余进度条**、在 Epic 查看）、**即将免费**列表、下次自动检查时间与失败重试时间；工具栏 **立即领取**（手动触发守护进程执行并自动刷新结果） |
+| **历史** | **历史免费游戏**（每次检查累计的免费场次，含历史状态与「Epic 账号库已确认 / 账号库未找到」，可按名称筛选）与 **本软件领取过的游戏列表**（新领取 / 当时已在库，按领取时间倒序）；顶部显示账号库核对进度与上次同步时间 |
 | **通知** | 统一 / 特殊 Webhook 渠道状态、**四类事件**（领取成功 / 领取失败 / 登录丢失 / 无法访问）的统一开关与特殊渠道开关、**心跳状态**（上次成功、下次时间、次数、失败原因）、按事件**发送测试通知**、上次运行结果（逐游戏状态与失败原因）、**通知记录**（含渠道：统一 / 特殊）、**运行轨迹与截图**（最近 10 次运行可切换，逐步查看动作 / 耗时 / 消息 / 点击坐标与目标文案 / 页面 URL / 截图缩略图 / 页面文本，可下载 `journal.json`；运行中每 3 秒自动刷新）、**运行日志**（最近 120 行 + 下载完整 `claimer.log`）、**失败截图与页面快照**（领取失败 / 登录丢失 / 安全验证 / 异常时自动保存的 PNG 截图与 txt，可在线预览、查看原图、下载，自动保留最新 80 个） |
-| **设置** | **Epic 登录态导入**（从 Ego / Chrome 导出的 `epic-cookies.json` 替换飞牛 Chrome 浏览器的 Epic 登录态并自动验证）、在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、**统一 Webhook URL** 与**特殊 Webhook URL**（各自可清除、留空不改）、**事件独立开关**（领取成功 / 领取失败 / 登录丢失 / 无法访问，及登录丢失 / 无法访问是否走特殊渠道）、**心跳开关与间隔**、通知冷却、**Agent API 高权限密钥**（生成带有效期的临时 Key、一次性明文复制、查看 / 吊销 Key 与监听状态） —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
+| **设置** | **Epic 登录态导入**（从 Ego / Chrome 导出的 `epic-cookies.json` 替换飞牛 Chrome 浏览器的 Epic 登录态并自动验证）、在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、**统一 Webhook URL** 与**特殊 Webhook URL**（各自可清除、留空不改）、**事件独立开关**（领取成功 / 领取失败 / 登录丢失 / 无法访问，及登录丢失 / 无法访问是否走特殊渠道）、**心跳开关与间隔**、通知冷却、**账号库缓存小时数**（`LIBRARY_CACHE_HOURS`，默认 6，0 表示每次刷新）、**Agent API 高权限密钥**（生成带有效期的临时 Key、一次性明文复制、查看 / 吊销 Key 与监听状态） —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
 
 | 浅色 · 宽屏 | 深色 · 宽屏 |
 | --- | --- |
@@ -34,6 +34,8 @@
 | ![设置页](docs/screenshots/settings-desktop-dark.png) | ![手机浅色](docs/screenshots/free-mobile-light.png) ![手机深色](docs/screenshots/history-mobile-dark.png) |
 | **运行轨迹与截图（通知页）** | **Agent API 高权限密钥（设置页）** |
 | ![运行轨迹-浅色](docs/screenshots/journal-desktop-light.png) ![运行轨迹-手机深色](docs/screenshots/journal-mobile-dark.png) | ![Agent Key-深色](docs/screenshots/agent-keys-desktop-dark.png) ![Agent Key-手机浅色](docs/screenshots/agent-keys-mobile-light.png) |
+| **登录状态与 Epic 账号库（免费页）** | **账号库核对与未登录指引（手机）** |
+| ![账号卡-桌面浅色](docs/screenshots/account-free-desktop-light.png) ![账号卡-手机深色](docs/screenshots/account-free-mobile-dark.png) | ![历史页账号库核对](docs/screenshots/account-history-desktop-light.png) ![未登录指引](docs/screenshots/account-login-required-mobile-light.png) |
 
 ## 功能特性
 
@@ -42,6 +44,7 @@
 - **复用现有登录态**：不保存 Epic 账号密码；默认直接复用飞牛「Chrome 浏览器」里的会话（与 `jlc-sign` 凭证同步同一套 CDP 习惯）。飞牛浏览器过不了登录验证时，可用 `scripts/export_epic_cookies.py` 从本机 Ego / Chrome 导出 Epic Cookie，在界面「设置 → Epic 登录态」导入：Cookie 仅在内存中经 CDP 写入飞牛 Chrome 浏览器（由浏览器自身保存），不写入应用数据目录、不写日志、不回显。
 - **免费列表纯 HTTP**：调用 Epic 公开的 `freeGamesPromotions` 接口，同时给出「当前免费」与「即将免费」。
 - **幂等**：本地 `state.json` 记录每个 offer 的领取状态与场次结束时间，已领过的自动跳过；同一 offer 新一期免费活动会重新尝试。
+- **进入页面自动探测登录与账号库核对**：打开管理界面后自动检测飞牛 Chrome 浏览器 CDP 与 Epic 登录态，结果写入 `state.json` 并在免费页顶部展示；未登录 / 被安全验证 / 浏览器不可达时给出对应指引。登录正常后（或点「刷新账号库」）在已登录的 Epic 账号页同源读取**订单历史**，核对当前限免与历史免费游戏是否已在库——命中库缓存的游戏直接标为「已在库」并跳过结算页，历史页也按账号库而非只按本软件领取记录标注状态；结果写入 `library.json` 缓存（`LIBRARY_CACHE_HOURS` 默认 6 小时，0 = 每次刷新），期限内复用缓存减少探测；领取成功 / 已在库时增量更新缓存。
 - **失败与事件可观测**：失败原因分类（浏览器 CDP 不可达 / 未登录 / 被安全验证拦截 / 结算页未找到下单按钮 / 验证码 / 下单超时 / 接口失败 / 脚本异常），失败时把页面**文本快照 + PNG 截图**落到 `debug/`（`*-login.png` / `*-security.png` / `*-fail.png` / `*-exception.png`），界面「通知」页可直接预览与下载，同时把结构化消息发给 Webhook Hub。
 - **运行轨迹与逐步截图**：每次运行（定时 / 手动 / CLI）生成 `journal/<run_id>/journal.json` + 步骤 PNG，记录做了什么、点击坐标与按钮文案、当时页面 URL / 标题 / 文本摘要、截图与失败级别；通知页可切换查看并下载 JSON，Agent API 可实时轮询。自动保留最近 30 次、每次最多 40 张截图。
 - **Agent API（可选，临时高权限 Key）**：在设置页生成 `epk_…` 临时 Key（有效期 1–1440 分钟，默认 60；只存 SHA-256，明文只显示一次，可随时吊销），仅存在有效 Key 时监听 `AGENT_API_HOST:AGENT_API_PORT`（默认 `0.0.0.0:8640`，已避开 32768–60999 临时端口段），吊销最后一个 Key 后立即停止监听；支持读取状态 / 概览 / 运行轨迹与截图 / 日志 / 失败快照 / 脱敏配置 / 通知，以及触发立即领取、测试通知、心跳。管理界面自身仍只走飞牛统一网关 Unix Socket。
@@ -105,7 +108,7 @@ epic-claimer-fpk/
 
 **安装步骤**
 
-1. 把 `dist/epic-claimer_1.5.0_all.fpk` 拷到 NAS。
+1. 把 `dist/epic-claimer_1.6.0_all.fpk` 拷到 NAS。
 2. fnOS 应用中心 → 手动安装 → 选择该 fpk（从 1.0.0 升级会保留配置与状态；升级向导里会尽量保留原有数据）。
 3. 装完自动启动，桌面会出现 **Epic 免费游戏** 图标（点开即图形界面），并在约 15 秒后进行首次自检：正常会直接领取当前免费游戏；若未登录 / CDP 不通，会按失败原因发 Webhook 通知（未配置 `WEBHOOK_URL` 时只写本地日志）。
 
@@ -136,6 +139,7 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | `WEBHOOK_SPECIAL_URL` | 空 | **特殊渠道**：只用于 `login_lost` / `unreachable` 的第二个接收 URL（通常指向独立会话 `epic-claimer-alert`）；可留空 |
 | `RUN_TIMES` | `09:20,21:20` | 每天定时检查时刻（本地时间，逗号分隔） |
 | `RETRY_COOLDOWN_MIN` | `180` | 有游戏失败 / 未登录时的重试间隔（分钟） |
+| `LIBRARY_CACHE_HOURS` | `6` | Epic 账号库（订单历史）缓存有效小时数；期限内复用 `library.json`，不重复探测；`0` = 每次运行都刷新 |
 | `NOTIFY_COOLDOWN_HOURS` | `12` | 同一事件 / 失败原因的 Webhook 通知冷却（小时） |
 | `NOTIFY_SUCCESS` | `1` | 领取成功是否发通知（`event=claim_success`） |
 | `NOTIFY_FAILURE` | `1` | 普通领取失败是否发通知（`event=claim_failed`） |
@@ -243,14 +247,17 @@ curl -H "Authorization: Bearer $KEY" "$BASE/api/agent/journal/file?run=<run_id>&
 curl -H "Authorization: Bearer $KEY" "$BASE/api/agent/logs?lines=200"
 curl -H "Authorization: Bearer $KEY" $BASE/api/agent/debug/files
 curl -H "X-API-Key: $KEY" -X POST $BASE/api/agent/actions/run-now -H 'Content-Type: application/json' -d '{"dry_run": false}'
+curl -H "Authorization: Bearer $KEY" $BASE/api/agent/library
+curl -H "Authorization: Bearer $KEY" -X POST $BASE/api/agent/actions/login-check -H 'Content-Type: application/json' -d '{}'
 ```
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/agent/health` | 无鉴权健康检查 |
 | GET | `/api/agent/me` | 当前 Key 公开信息 + Agent API 监听状态 |
-| GET | `/api/agent/status` | 轻量实时状态（守护进程状态、是否运行中、最新轨迹摘要、下次运行计划） |
-| GET | `/api/agent/overview` | 完整概览（免费列表、计数、上次运行、脱敏配置视图、最新轨迹摘要） |
+| GET | `/api/agent/status` | 轻量实时状态（守护进程状态、是否运行中、最新轨迹摘要、下次运行计划、登录状态 `login`、账号库 `library`） |
+| GET | `/api/agent/overview` | 完整概览（免费列表、计数、上次运行、脱敏配置视图、最新轨迹摘要、登录状态与账号库状态） |
+| GET | `/api/agent/library` | 登录状态与 Epic 账号库缓存（同步时间、条目数、是否过期、最近错误；不回显订单明细） |
 | GET | `/api/agent/journal/runs?limit=20` | 最近运行轨迹列表 |
 | GET | `/api/agent/journal/latest` | 最新一次运行完整轨迹（无记录返回 `run: null`） |
 | GET | `/api/agent/journal/run?id=<run_id>` | 指定运行完整轨迹 |
@@ -261,6 +268,8 @@ curl -H "X-API-Key: $KEY" -X POST $BASE/api/agent/actions/run-now -H 'Content-Ty
 | GET | `/api/agent/config` | 配置脱敏视图 |
 | GET | `/api/agent/notifications` | 通知状态与通道脱敏信息 |
 | POST | `/api/agent/actions/run-now` | 触发立即领取（body 可带 `{"dry_run": true}`） |
+| POST | `/api/agent/actions/login-check` | 立即探测 Chrome CDP 与 Epic 登录态（body 可带 `{"force_library": true}` 同时强制刷新账号库） |
+| POST | `/api/agent/actions/library/sync` | 登录正常时立即刷新 Epic 账号库缓存（忽略 TTL） |
 | POST | `/api/agent/actions/test-webhook` | 发送测试通知（body 可带 `{"event": "claim_failed"}`） |
 | POST | `/api/agent/actions/heartbeat` | 立即发送心跳 |
 
@@ -313,6 +322,7 @@ curl -H "X-API-Key: $KEY" -X POST $BASE/api/agent/actions/run-now -H 'Content-Ty
 | `logs/lifecycle.log` | 安装 / 升级 / 启动 / 停止记录 |
 | `debug/*-fail.txt` / `*-fail.png` | 失败时的页面 URL + 文本快照与页面截图（诊断页面改版用，不含 Cookie；登录丢失为 `*-login.*`、安全验证为 `*-security.*`、异常为 `*-exception.*`；自动保留最新 80 个） |
 | `journal/<run_id>/journal.json` + `*.png` | 每次运行的逐步轨迹（动作、耗时、点击坐标与按钮文案、页面 URL / 文本摘要、截图）；保留最近 30 次、单次最多 40 张截图 |
+| `library.json` | Epic 账号库缓存（订单历史核对结果：`synced_at` / `offers` / `namespaces` / 条目数、来源、最近一次错误、登录状态）；`LIBRARY_CACHE_HOURS` 内复用，减少重复探测；只保存游戏标识与名称，不保存完整订单或支付信息 |
 | `agent_keys.json` | Agent API 临时 Key 记录（只存 `epk_` 前缀、SHA-256 摘要、名称、有效期、吊销 / 最近使用；不存明文；尝试 `chmod 600`） |
 
 ## 安全说明
@@ -321,7 +331,7 @@ curl -H "X-API-Key: $KEY" -X POST $BASE/api/agent/actions/run-now -H 'Content-Ty
 - `WEBHOOK_URL` / `WEBHOOK_SPECIAL_URL` 含接收 Token：只写在权限 600 的 `epic-claimer.env`（以及 `data/` 下 gitignored 的本地草稿），日志与界面里一律脱敏（`mask_secret`）；界面只显示域名前缀与尾号。
 - 管理界面鉴权：只监听飞牛统一网关的 Unix Socket（`app.sock`，权限 666 供网关进程连接），**不开放页面 TCP 端口**，登录态由飞牛统一校验，应用不设访问令牌或密码（与 `xiaomi-camera-viewer` 一致）。只有显式开启 `WEB_TCP=1` 调试时才会在 `WEB_HOST:WEB_PORT` 上额外提供 HTTP（请自行限制来源）。
 - 可选 Agent API：仅在存在有效临时 Key 时监听 `AGENT_API_HOST:AGENT_API_PORT`（默认 `0.0.0.0:8640`，HTTP 明文）；Key 形如 `epk_…`，只存 SHA-256、明文只显示一次、有效期 1–1440 分钟且可随时吊销，不提供管理 Key 的 API 以防提权，写操作需 `run` scope；吊销全部 Key 后立即停止监听。不需要 Agent API 时请吊销所有 Key，或将其限制在 Tailscale / 可信局域网。
-- 运行轨迹与失败快照中的截图可能包含 Epic 页面上的账号昵称或订单信息：只保存在应用数据目录（仅本机网关界面与持有效 Key 的 Agent 可读），提 Issue 时请注意打码。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「导入 Epic 登录态」「保存白名单设置项」，保存设置时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
+- 运行轨迹与失败快照中的截图可能包含 Epic 页面上的账号昵称或订单信息：只保存在应用数据目录（仅本机网关界面与持有效 Key 的 Agent 可读），提 Issue 时请注意打码。`library.json` 只保存订单历史中游戏的 offerId / namespace / 标题，用于核对是否已在库，不保存价格、订单号等支付信息；日志只记录同步到的条目数与页数，不打印订单明细。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「导入 Epic 登录态」「重新检测登录」「刷新账号库」「保存白名单设置项」，保存设置时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
 - 不向任何第三方上报数据；只访问 Epic 官方域名（界面卡片封面图直连 Epic CDN）、本机 CDP 与你配置的 Webhook Hub。
 - 自动化领取处于 Epic 服务条款的灰色地带，存在风控 / 封号理论风险，请自行评估（建议用不常用的小号先试）。
 

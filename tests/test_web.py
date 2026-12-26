@@ -272,7 +272,8 @@ class WebTests(BaseWebTest):
         self.assertEqual(set(data["errors"].keys()), {"retry_cooldown_min", "claim_timeout", "webhook_url"})
 
         code, data = self.post_json("/api/settings", {"run_times": "08:05, 22:10,08:05", "retry_cooldown_min": 60, "notify_cooldown_hours": 6,
-                                                     "claim_timeout": 90, "page_timeout": 50, "notify_success": True, "dry_run": True})
+                                                     "claim_timeout": 90, "page_timeout": 50, "library_cache_hours": 12,
+                                                     "notify_success": True, "dry_run": True})
         self.assertEqual(code, 200, data)
         self.assertTrue(data["ok"])
         s = data["settings"]
@@ -281,6 +282,7 @@ class WebTests(BaseWebTest):
         self.assertEqual(s["notify_cooldown_hours"], 6)
         self.assertEqual(s["claim_timeout"], 90)
         self.assertEqual(s["page_timeout"], 50)
+        self.assertEqual(s["library_cache_hours"], 12)
         self.assertTrue(s["notify_success"])
         self.assertTrue(s["dry_run"])
         self.assertTrue(self.runner.wake.is_set())
@@ -289,6 +291,7 @@ class WebTests(BaseWebTest):
         self.assertIn("# 测试配置", text)  # 注释保留
         self.assertIn("RUN_TIMES=08:05,22:10", text)
         self.assertIn("NOTIFY_SUCCESS=1", text)
+        self.assertIn("LIBRARY_CACHE_HOURS=12", text)
         self.assertIn("DRY_RUN=1", text)
         self.assertIn("RETRY_COOLDOWN_MIN=60", text)
         self.assertIn("WEBHOOK_URL=http://example.com/hook/epic-claimer/secret-token", text)  # 未提供 webhook_url 时不改动
@@ -717,6 +720,220 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(len(n["recent"]), 1)
             self.assertEqual(n["last_run"]["status"], "api_error")
             self.assertTrue(ctx.api_history_claimed()["total"] == 1)
+
+
+class LibraryWebTests(unittest.TestCase):
+    """登录态探测 + Epic 账号库（订单历史）缓存核对。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data_dir = self.tmp.name
+        self.cfg = epic.Config.load(self.data_dir)
+        self.cfg["LIBRARY_CACHE_HOURS"] = "6"
+        self.log = epic.Logger(None, echo=False)
+        self.now = epic.now_local()
+        self.payload = build_payload(self.now)
+        self.games = epic.parse_free_games(self.payload, self.now)
+        self._orig_fetch = epic.fetch_free_games
+        epic.fetch_free_games = staticmethod(lambda cfg, timeout=12: self.payload)
+        self.addCleanup(lambda: setattr(epic, "fetch_free_games", self._orig_fetch))
+        self.state_path = os.path.join(self.data_dir, "state.json")
+        state = epic.State.load(self.state_path)
+        epic.remember_offers(state, self.games, self.now)
+        state.data["last_offers"] = {
+            "time": epic.iso_local(self.now),
+            "current": self.games["current"],
+            "upcoming": self.games["upcoming"],
+        }
+        state.save()
+        self.ctx = epic_claimer_web.WebContext(epic, self.cfg, self.log, None)
+
+    def test_library_overrides_current_and_history_status(self):
+        lib = epic.build_library_from_items([
+            {"offer_id": "offer-current-1", "namespace": "ns-1", "title": "Current Free Game"},
+            {"offer_id": "old-free-1", "namespace": "ns-old", "title": "Old Free Game"},
+        ], pages=2)
+        state = epic.State.load(self.state_path)
+        cur = next(g for g in self.games["current"] if g["offer_id"] == "offer-current-1")
+        row = epic_claimer_web.enrich_game(epic, state, cur, time.time(), library=lib)
+        self.assertEqual(row["status"], "already_owned")
+        self.assertEqual(row["status_source"], "library")
+        self.assertTrue(row["in_library"])
+        self.assertEqual(row["library_checked_at"], lib["synced_at"])
+        self.assertEqual(row["updated_at"], lib["synced_at"])
+        # 历史免费游戏：本地没有领取记录，但账号库里有 → already_owned，而不是已错过
+        past = {
+            "offer_id": "old-free-1", "namespace": "ns-old", "title": "Old Free Game",
+            "start": "2026-11-01T00:00:00+08:00", "end": "2026-11-08T00:00:00+08:00",
+            "start_epoch": time.time() - 86400 * 30, "end_epoch": time.time() - 86400 * 20,
+        }
+        past_missing = dict(past, offer_id="old-free-2", namespace="ns-old-2", title="Missed Free Game")
+        row_owned = epic_claimer_web.enrich_game(epic, state, past, time.time(), library=lib)
+        row_missed = epic_claimer_web.enrich_game(epic, state, past_missing, time.time(), library=lib)
+        self.assertEqual(row_owned["status"], "already_owned")
+        self.assertEqual(row_owned["status_source"], "library")
+        self.assertEqual(row_missed["status"], "missed")
+        self.assertFalse(row_missed["in_library"])
+
+    def test_apply_library_to_state_marks_already_owned_and_history(self):
+        lib = epic.build_library_from_items([
+            {"offer_id": "offer-current-1", "namespace": "ns-1", "title": "Current Free Game"},
+        ])
+        # 测试夹具里两个免费游戏共用 ns-1；这里只按 offerId 精确匹配，避免跨游戏命名空间碰撞
+        lib["namespaces"] = {}
+        state = epic.State.load(self.state_path)
+        marked = epic.apply_library_to_state(state, lib, self.games["current"], self.now)
+        self.assertEqual([g["offer_id"] for g in marked], ["offer-current-1"])
+        entry = state.data["offers"]["offer-current-1"]
+        self.assertEqual(entry["status"], "already_owned")
+        self.assertIn("订单历史", entry["detail"])
+        self.assertTrue(state.is_done(marked[0]))
+        self.assertEqual(state.data["history"][-1]["offer_id"], "offer-current-1")
+        # 已拥有后再次应用不重复标记
+        self.assertEqual(epic.apply_library_to_state(state, lib, self.games["current"], self.now), [])
+
+    def test_library_cache_ttl_stale(self):
+        lib = epic.build_library_from_items([], now_ts=time.time())
+        self.assertFalse(epic.library_stale(self.cfg, lib))
+        self.assertTrue(epic.library_stale(self.cfg, lib, now_ts=time.time() + 7 * 3600))
+        self.cfg["LIBRARY_CACHE_HOURS"] = "0"
+        self.assertTrue(epic.library_stale(self.cfg, lib))
+        self.assertTrue(epic.library_stale(self.cfg, epic.empty_library()))
+
+    def test_login_check_syncs_library_and_force_refresh(self):
+        calls = []
+
+        def fake_probe(cfg, log, want_library=False, force_library=False):
+            calls.append({"want_library": want_library, "force_library": force_library})
+            return {
+                "login": epic.default_login_view("logged_in", "已登录", checked_at=epic.iso_local(), browser="Chrome/Test"),
+                "library": {
+                    "ok": True, "pages": 1,
+                    "items": [{"offer_id": "offer-current-1", "namespace": "ns-1", "title": "Current Free Game"}],
+                },
+                "library_attempted": True,
+                "browser": "Chrome/Test",
+            }
+
+        with mock.patch.object(epic, "probe_browser", side_effect=fake_probe):
+            code, res = self.ctx.api_login_check({})
+            self.assertEqual(code, 200)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["login"]["state"], "logged_in")
+            self.assertTrue(res["library_synced"])
+            self.assertTrue(res["library"]["has_data"])
+            self.assertEqual(res["library"]["count"], 1)
+            self.assertEqual(calls[-1], {"want_library": True, "force_library": False})
+            ov = self.ctx.api_overview()
+            self.assertEqual(ov["login"]["state"], "logged_in")
+            self.assertTrue(ov["library"]["has_data"])
+            cur = next(g for g in ov["current"] if g["offer_id"] == "offer-current-1")
+            self.assertEqual(cur["status"], "already_owned")
+            self.assertEqual(cur["status_source"], "library")
+            # 手动刷新账号库必须强制重新探测订单历史
+            code2, res2 = self.ctx.api_library_sync({})
+            self.assertEqual(code2, 200)
+            self.assertTrue(res2["library_synced"])
+            self.assertEqual(calls[-1], {"want_library": True, "force_library": True})
+        saved = epic.State.load(self.state_path)
+        self.assertEqual(saved.data["login"]["state"], "logged_in")
+        lib = epic.load_library(self.cfg)
+        self.assertIn("offer-current-1", lib["offers"])
+        self.assertIn("ns-1", lib["namespaces"])
+
+    def test_login_check_not_logged_in_returns_hint_without_library(self):
+        def fake_probe(cfg, log, want_library=False, force_library=False):
+            return {
+                "login": epic.default_login_view("not_logged_in", "未登录（跳转到 Epic 登录页）", checked_at=epic.iso_local()),
+                "library": None, "library_attempted": False, "browser": "Chrome/Test",
+            }
+
+        with mock.patch.object(epic, "probe_browser", side_effect=fake_probe):
+            code, res = self.ctx.api_login_check({})
+        self.assertEqual(code, 200)
+        self.assertEqual(res["login"]["state"], "not_logged_in")
+        self.assertIn("Chrome", res["login"]["hint"])
+        self.assertFalse(res["library_synced"])
+        self.assertIn("需要先登录", res["library_error"])
+        self.assertFalse(epic.load_library(self.cfg)["synced_ts"])
+
+    def test_probe_browser_sequence_cdp_unreachable_and_cache(self):
+        with mock.patch.object(epic, "cdp_version", side_effect=RuntimeError("refused")):
+            res = epic.probe_browser(self.cfg, self.log, want_library=True)
+        self.assertEqual(res["login"]["state"], "unreachable")
+        self.assertIn("CDP", res["login"]["detail"])
+        self.assertFalse(res["library_attempted"])
+
+        closed = {"page": False, "tab": None}
+        calls = []
+
+        class FakePage:
+            def __init__(self, tab, log):
+                self.tab = tab
+
+            def snapshot(self):
+                return {"href": "https://accounts.epicgames.com/account/personal", "title": "Account"}
+
+            def close(self):
+                closed["page"] = True
+
+        def fake_fetch(page, cfg, log):
+            calls.append("fetch")
+            return {"ok": True, "items": [
+                {"offer_id": "offer-current-1", "namespace": "ns-1", "title": "Current Free Game"},
+            ], "pages": 1, "status": 200, "error": "", "login_required": False}
+
+        with mock.patch.object(epic, "cdp_version", return_value={"Browser": "Chrome/Test"}), \
+                mock.patch.object(epic, "cdp_new_tab", return_value={"id": "tab-1"}), \
+                mock.patch.object(epic, "cdp_close_tab", side_effect=lambda tab_id, log: closed.update(tab=tab_id)), \
+                mock.patch.object(epic, "Page", FakePage), \
+                mock.patch.object(epic, "check_login", return_value=("logged_in", "已登录")), \
+                mock.patch.object(epic, "fetch_library_orders", side_effect=fake_fetch):
+            res1 = epic.probe_browser(self.cfg, self.log, want_library=True)
+            self.assertEqual(res1["login"]["state"], "logged_in")
+            self.assertTrue(res1["library_attempted"])
+            self.assertTrue(closed["page"])
+            self.assertEqual(closed["tab"], "tab-1")
+            self.assertEqual(len(calls), 1)
+            # 保存快照后，缓存未过期：再次探测只检查登录态，不再读取订单历史
+            epic.save_library_snapshot(self.cfg, res1["library"]["items"], pages=1)
+            res2 = epic.probe_browser(self.cfg, self.log, want_library=True)
+            self.assertFalse(res2["library_attempted"])
+            self.assertTrue(res2["library"]["skipped"])
+            self.assertEqual(len(calls), 1)
+            # 强制刷新会再次读取订单历史
+            res3 = epic.probe_browser(self.cfg, self.log, want_library=True, force_library=True)
+            self.assertTrue(res3["library_attempted"])
+            self.assertEqual(len(calls), 2)
+
+    def test_http_routes_login_check_and_library_sync(self):
+        def fake_probe(cfg, log, want_library=False, force_library=False):
+            return {
+                "login": epic.default_login_view("logged_in", "已登录", checked_at=epic.iso_local()),
+                "library": {"ok": True, "pages": 1, "items": []},
+                "library_attempted": True, "browser": "Chrome/Test",
+            }
+
+        runner = epic.Runner(self.cfg, self.log)
+        with mock.patch.object(epic, "probe_browser", side_effect=fake_probe):
+            servers = epic_claimer_web.start_servers(
+                epic, self.cfg, self.log, runner=runner, host="127.0.0.1", port=0, bind_sockets=False
+            )
+            try:
+                base = f"http://127.0.0.1:{servers.tcp.server_address[1]}"
+                for path in ("/api/login/check", "/api/library/sync"):
+                    req = urllib.request.Request(
+                        base + path, data=b"{}", method="POST",
+                        headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(body["ok"], body)
+                    self.assertEqual(body["login"]["state"], "logged_in")
+                    self.assertTrue(body["library_synced"])
+            finally:
+                servers.shutdown_all()
 
 
 if __name__ == "__main__":

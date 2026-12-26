@@ -494,9 +494,18 @@ def make_agent_handler(server):
                             "now_epoch": time.time(),
                             "daemon": {"active": runner is not None, "run_state": run_state},
                             "running": run_state != "idle",
+                            "login": ctx.login_view(state),
+                            "library": ctx.library_view(state),
                             "latest_journal": latest,
                             "last_run": ctx.lean_last_run(state),
                             "schedule": ctx.schedule_view(state),
+                        })
+                    if path == "/api/agent/library":
+                        state = ctx.load_state()
+                        return self._json(200, {
+                            "ok": True,
+                            "login": ctx.login_view(state),
+                            "library": ctx.library_view(state),
                         })
                     if path == "/api/agent/overview":
                         data = ctx.api_overview()
@@ -579,6 +588,14 @@ def make_agent_handler(server):
                     if path == "/api/agent/actions/heartbeat":
                         code, payload = ctx.api_action_heartbeat()
                         log(f"Agent API 发送心跳（key={rec['name']}）：{payload.get('message') or ''}", "INFO")
+                        return self._json(code, payload)
+                    if path == "/api/agent/actions/login-check":
+                        code, payload = ctx.api_login_check(body)
+                        log(f"Agent API 探测浏览器登录态（key={rec['name']}）：{payload.get('login', {}).get('state')}", "INFO")
+                        return self._json(code, payload)
+                    if path == "/api/agent/library/sync":
+                        code, payload = ctx.api_library_sync(body)
+                        log(f"Agent API 同步 Epic 账号库（key={rec['name']}）：synced={payload.get('library_synced')}", "INFO")
                         return self._json(code, payload)
                     return self._json(404, {"ok": False, "error": "not_found", "path": path, "message": "未知 Agent API 路径"})
                 return self._json(405, {"ok": False, "error": "method_not_allowed"})
