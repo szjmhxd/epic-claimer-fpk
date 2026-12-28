@@ -41,7 +41,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）

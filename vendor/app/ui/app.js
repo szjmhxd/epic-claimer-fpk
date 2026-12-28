@@ -111,6 +111,13 @@
     cli: '命令行', check: '检查', auto: '自动'
   };
 
+  var JOURNAL_STATUS_GROUP = {
+    ok: 'ok', all_done: 'ok', check_ok: 'ok',
+    failed: 'issues', error: 'issues', api_error: 'issues', not_logged_in: 'issues',
+    security_check: 'issues', browser_unreachable: 'issues',
+    running: 'running'
+  };
+
   var TABS = ['free', 'history', 'notify', 'logs', 'settings'];
 
   var state = {
@@ -159,6 +166,19 @@
     journalSig: '',
     logsPolling: false,
     journalPolling: false,
+    logsDetailOpen: false,
+    rawQuery: '',
+    rawKind: 'all',
+    rawArchive: '',
+    rawArchiveText: null,
+    rawArchiveError: '',
+    rawArchiveLoading: false,
+    rawArchiveLines: 0,
+    rawArchiveTruncated: false,
+    journalQuery: '',
+    journalFilter: 'all',
+    settingsCat: 'schedule',
+    settingsDetailOpen: false,
     agentKeyPlain: null,
     agentKeyBase: ''
   };
@@ -380,6 +400,8 @@
       catch (e) { location.hash = '#/' + tab; }
     }
     state.settingsDirty = false;
+    if (tab === 'settings') state.settingsDetailOpen = false;
+    if (tab === 'logs') state.logsDetailOpen = false;
     renderShell();
     loadTab(tab, false);
   }
@@ -504,6 +526,8 @@
     });
     document.title = TITLES[tab] + ' · Epic 免费游戏领取';
     $('#page-title').textContent = TITLES[tab];
+    var screenEl = $('.screen');
+    if (screenEl) screenEl.classList.toggle('screen--wide', tab === 'logs' || tab === 'settings');
 
     var sub = '';
     var o = state.data.overview;
@@ -1247,12 +1271,19 @@
     }
   }
 
-  // ----- 日志页：每一步截图日志（运行轨迹） -----
+// ----- 日志页：每一步截图日志（运行轨迹，左侧列表 + 右侧详情） -----
+  function journalStatusGroup(status) {
+    var key = String(status || '');
+    if (key.indexOf('login_') === 0) return 'issues';
+    return JOURNAL_STATUS_GROUP[key] || 'other';
+  }
+
   function selectJournal(id) {
     if (!id) return;
     state.selectedJournalId = id;
     state.journalUserPicked = true;
     state.loadingJournal = true;
+    state.logsDetailOpen = true;
     if (state.tab === 'logs') renderLogs();
     api('journal/run?id=' + encodeURIComponent(id)).then(function (res) {
       if (state.selectedJournalId !== id) return;
@@ -1262,7 +1293,7 @@
     }).then(function () {
       state.loadingJournal = false;
       state.journalSig = journalSignature();
-      if (state.tab === 'logs') renderLogs();
+      if (state.tab === 'logs') renderLogsKeepFocus();
     });
   }
 
@@ -1278,27 +1309,36 @@
     });
   }
 
-  function renderJournalSection(out) {
+  function applyJournalFilter() {
+    var q = (state.journalQuery || '').trim().toLowerCase();
+    var f = state.journalFilter || 'all';
+    var items = document.querySelectorAll('#journal-list-items .journal-run');
+    var shown = 0;
+    Array.prototype.forEach.call(items, function (item) {
+      var match = (f === 'all' || item.dataset.group === f) && (!q || (item.dataset.search || '').indexOf(q) >= 0);
+      item.hidden = !match;
+      if (match) shown++;
+    });
+    var empty = $('#journal-list-empty');
+    if (empty) empty.hidden = !(items.length && shown === 0);
+    var count = $('#journal-list-count');
+    if (count) count.textContent = (q || f !== 'all') ? ('显示 ' + shown + ' / ' + items.length + ' 次') : ('共 ' + items.length + ' 次');
+  }
+
+  function renderJournalListPane() {
     var data = state.data.journalRuns || {};
-    var runs = data.runs || [];
-    out.push(el('div', { class: 'list-section-header row-between' },
-      el('span', { text: '每一步截图日志（' + runs.length + '）' })));
-    out.push(el('p', { class: 'form-hint', text: '每次运行记录每一步做了什么、点击了哪里（坐标与按钮文案）、当时的页面地址与截图；运行中每 2 秒自动刷新。定时清理保留最近 30 次 / 30 天，每次最多 40 张截图。' }));
-    if (!runs.length) {
-      out.push(el('div', { class: 'card' },
-        el('p', { class: 't-subhead t-secondary', text: '还没有步骤截图日志。点击「立即领取」或等到下次定时任务执行后，这里会实时出现每一步的操作记录与截图。' }),
-        el('p', { class: 'form-hint', text: data.dir || '' })));
-      return;
-    }
-    var runItems = runs.slice(0, 20).map(function (r) {
+    var runs = (data.runs || []).slice(0, 20);
+    var items = runs.map(function (r) {
       var active = r.id === state.selectedJournalId;
       var info = journalStatusInfo(r.status);
       var trig = JOURNAL_TRIGGER_TEXT[r.trigger] || r.trigger || '自动';
       var line = trig + (r.dry_run ? ' · 试运行' : '') + ' · ' + (r.step_count || 0) + ' 步 · ' + (r.screenshot_count || 0) + ' 张截图';
       if (r.duration_s !== null && r.duration_s !== undefined) line += ' · ' + formatDuration(r.duration_s);
+      var search = [fmtDateTime(r.started_at), fmtDateTime(r.finished_at), trig, r.dry_run ? '试运行' : '', info.text, r.status || '', line].join(' ').toLowerCase();
       return el('button', {
-        type: 'button', class: 'journal-run' + (active ? ' is-active' : ''), role: 'listitem',
-        'aria-pressed': active ? 'true' : 'false',
+        type: 'button', class: 'journal-run logs-list-item' + (active ? ' is-active' : ''),
+        dataset: { journalId: r.id, group: journalStatusGroup(r.status), search: search },
+        role: 'listitem', 'aria-pressed': active ? 'true' : 'false',
         onclick: function () { selectJournal(r.id); }
       },
         el('span', { class: 'journal-run-top' },
@@ -1307,16 +1347,51 @@
         el('span', { class: 'journal-run-sub', text: line })
       );
     });
-    out.push(el('div', { class: 'journal-runs', role: 'list', 'aria-label': '最近运行记录' }, runItems));
+    var statusSel = el('select', { class: 'field logs-filter-select', id: 'journal-log-status', 'aria-label': '按状态筛选运行记录', onchange: function (e) { state.journalFilter = e.target.value || 'all'; applyJournalFilter(); } },
+      el('option', { value: 'all' }, '全部状态'),
+      el('option', { value: 'issues' }, '有失败 / 异常'),
+      el('option', { value: 'ok' }, '已完成'),
+      el('option', { value: 'running' }, '运行中'),
+      el('option', { value: 'other' }, '其他'));
+    statusSel.value = state.journalFilter || 'all';
+    var searchInput = el('input', {
+      class: 'field logs-filter-input', id: 'journal-log-filter', type: 'search',
+      placeholder: '筛选日期、触发方式或状态', 'aria-label': '筛选运行记录',
+      value: state.journalQuery || '',
+      oninput: function (e) { state.journalQuery = e.target.value || ''; applyJournalFilter(); }
+    });
+    return el('aside', { class: 'card logs-list-pane', 'aria-label': '每一步截图日志列表' },
+      el('div', { class: 'logs-list-head' },
+        el('div', { class: 'logs-list-title' },
+          el('span', { text: '运行记录' }),
+          el('span', { class: 'logs-list-count', id: 'journal-list-count', text: '共 ' + runs.length + ' 次' })),
+        searchInput,
+        statusSel),
+      runs.length
+        ? el('div', { class: 'logs-list-scroll', id: 'journal-list-items', role: 'list', 'aria-label': '最近运行记录' }, items)
+        : el('div', { class: 'logs-list-empty', id: 'journal-list-empty-raw', text: '还没有步骤截图日志' }),
+      el('div', { class: 'logs-list-empty', id: 'journal-list-empty', hidden: true, text: '没有匹配的运行记录，调整筛选条件试试。' })
+    );
+  }
 
+  function renderJournalDetailPane() {
+    var data = state.data.journalRuns || {};
+    var runs = data.runs || [];
+    var pane = el('div', { class: 'logs-detail-pane', id: 'journal-detail-pane' }, logsBackButton());
+    if (!runs.length) {
+      pane.appendChild(el('div', { class: 'card' },
+        el('p', { class: 't-subhead t-secondary', text: '还没有步骤截图日志。点击「立即领取」或等到下次定时任务执行后，这里会实时出现每一步的操作记录与截图。' }),
+        el('p', { class: 'form-hint', text: data.dir || '' })));
+      return pane;
+    }
     var jr = state.data.journalRun;
     if (state.loadingJournal && (!jr || jr.id !== state.selectedJournalId)) {
-      out.push(el('div', { class: 'card' }, el('p', { class: 't-subhead t-secondary', text: '正在读取这次运行的轨迹…' })));
-      return;
+      pane.appendChild(el('div', { class: 'card' }, el('p', { class: 't-subhead t-secondary', text: '正在读取这次运行的轨迹…' })));
+      return pane;
     }
     if (!jr || jr.id !== state.selectedJournalId) {
-      out.push(el('div', { class: 'card' }, el('p', { class: 't-subhead t-secondary', text: '选择上方一次运行查看每一步操作与截图。' })));
-      return;
+      pane.appendChild(el('div', { class: 'card' }, el('p', { class: 't-subhead t-secondary', text: '从左侧选择一次运行，查看每一步操作与截图。' })));
+      return pane;
     }
     var jinfo = journalStatusInfo(jr.status);
     var jtrig = JOURNAL_TRIGGER_TEXT[jr.trigger] || jr.trigger || '自动';
@@ -1367,8 +1442,9 @@
       });
       detailNodes.push(el('div', { class: 'journal-steps' }, stepNodes));
     }
-    out.push(el('div', { class: 'card journal-card' }, detailNodes));
-    out.push(el('p', { class: 'form-hint', text: '每次运行保存在数据目录的 journal/ 下（最多保留最近 30 次 / 30 天，每次最多 40 张截图）' }));
+    pane.appendChild(el('div', { class: 'card journal-card' }, detailNodes));
+    pane.appendChild(el('p', { class: 'form-hint', text: '每次运行保存在数据目录的 journal/ 下（最多保留最近 30 次 / 30 天，每次最多 40 张截图）' }));
+    return pane;
   }
 
   function renderNotify() {
@@ -1535,15 +1611,19 @@
     setChildren(view, out);
   }
 
-  // ----- 日志页（纯日志 / 每一步截图日志，支持实时刷新与定时切割） -----
+// ----- 日志页（纯日志 / 每一步截图日志：左侧带筛选列表 + 右侧日志详情，实时刷新与定时切割） -----
   function fmtClockSec(d) {
     return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  function archivesSig(logs) {
+    return ((logs && logs.archives) || []).map(function (a) { return a.name + ':' + a.size; }).join(',');
   }
 
   function logSignature(logs) {
     if (!logs) return '';
     var lines = logs.lines || [];
-    var arch = (logs.archives || []).map(function (a) { return a.name + ':' + a.size; }).join(',');
+    var arch = archivesSig(logs);
     var rot = logs.rotation || {};
     return [logs.exists ? 1 : 0, logs.size || 0, logs.mtime_ts || 0, lines.length,
       lines.length ? lines[lines.length - 1] : '', arch, rot.next_rotate_at || '', rot.last_rotate_at || ''].join('|');
@@ -1630,66 +1710,254 @@
     return el('section', { class: 'card logs-control-card', id: 'logs-control-card', 'aria-label': '日志实时刷新与切割' }, logControlCardChildren());
   }
 
-  function archiveNodes(logs) {
-    var archives = (logs && logs.archives) || [];
-    var rot = (logs && logs.rotation) || {};
-    if (!archives.length) {
-      return [el('div', { class: 'card' },
-        el('p', { class: 't-subhead t-secondary', text: '还没有历史归档。到达切割周期或点「立即切割」后，旧日志会归档到这里。' }),
-        el('p', { class: 'form-hint', text: '归档目录：logs/archive/ · 最多保留 ' + (rot.keep_files || 14) + ' 份，超出后自动清理最旧的归档。' }))];
-    }
-    return [el('div', { class: 'list' }, archives.map(function (a) {
-      var href = BASE + (a.download_url || ('api/logs/archive?name=' + encodeURIComponent(a.name || '')));
-      return el('div', { class: 'result-row log-archive-row' },
-        el('div', { class: 'row-main' },
-          el('span', { class: 'row-title', text: a.name || '—' }),
-          el('span', { class: 'row-sub', text: fmtDateTime(a.mtime) + ' · ' + fmtBytes(a.size) })),
-        el('a', { class: 'btn btn--plain btn--compact', href: href, download: a.name || 'log.txt', title: '下载这份归档日志' }, '下载'));
-    }))];
+  function logsBackButton() {
+    return el('button', {
+      type: 'button', class: 'btn btn--plain btn--compact logs-back-btn', 'aria-label': '返回日志列表',
+      onclick: function () { state.logsDetailOpen = false; renderLogs(); }
+    }, '‹ 返回列表');
   }
 
-  function renderRawLogNodes(out) {
+  function logTerminalWrap(name, meta, preId, text, visible) {
+    return el('div', { class: 'log-terminal-wrap' },
+      el('div', { class: 'log-terminal-head' },
+        el('span', { class: 'log-terminal-name', text: name }),
+        el('span', { class: 'log-terminal-meta', text: meta })),
+      el('pre', {
+        class: 'log-block log-stream log-terminal', id: preId, tabindex: '0', 'aria-label': '日志内容',
+        hidden: visible === false, text: text
+      }));
+  }
+
+  function applyRawFilter() {
+    var q = (state.rawQuery || '').trim().toLowerCase();
+    var kind = state.rawKind || 'all';
+    var items = document.querySelectorAll('#raw-list-items .logs-list-item');
+    var shown = 0, archiveShown = 0, archiveTotal = 0;
+    Array.prototype.forEach.call(items, function (item) {
+      var k = item.dataset.kind || '';
+      if (k === 'archive') archiveTotal++;
+      var match = (kind === 'all' || k === kind) && (!q || (item.dataset.search || '').indexOf(q) >= 0);
+      item.hidden = !match;
+      if (match) {
+        shown++;
+        if (k === 'archive') archiveShown++;
+      }
+    });
+    var label = $('#raw-archive-label');
+    if (label) label.hidden = !(archiveTotal > 0 && (kind === 'all' || kind === 'archive') && archiveShown > 0);
+    var empty = $('#raw-list-empty');
+    if (empty) empty.hidden = !(items.length && shown === 0);
+    var count = $('#raw-list-count');
+    if (count) {
+      count.textContent = (q || kind !== 'all') ? ('显示 ' + shown + ' / ' + items.length + ' 条')
+        : (archiveTotal ? ('当前日志 + ' + archiveTotal + ' 份归档') : '仅当前日志');
+    }
+  }
+
+  function renderRawListPane() {
     var logs = state.data.logs || {};
+    var archives = logs.archives || [];
+    var lines = logs.lines || [];
+    var currentActive = !state.rawArchive;
+    var currentItem = el('button', {
+      type: 'button', class: 'logs-list-item' + (currentActive ? ' is-active' : ''),
+      dataset: { kind: 'current', search: ('当前日志 claimer.log 实时 最新 ' + (logs.exists ? '有内容' : '尚未生成')).toLowerCase() },
+      role: 'listitem', 'aria-pressed': currentActive ? 'true' : 'false',
+      onclick: function () { selectRawArchive(''); }
+    },
+      el('span', { class: 'logs-item-top' },
+        el('span', { class: 'logs-item-title', text: '当前日志' }),
+        el('span', { class: 'log-list-live' }, el('span', { class: 'log-live-dot', 'aria-hidden': 'true' }), '实时')),
+      el('span', { class: 'logs-item-sub', text: 'claimer.log · ' + (logs.exists ? (fmtBytes(logs.size) + ' · 最近 ' + lines.length + ' 行') : '尚未生成') })
+    );
+    var archiveItems = archives.map(function (a) {
+      var active = state.rawArchive === a.name;
+      var search = [a.name, fmtDateTime(a.mtime), fmtBytes(a.size), '历史归档'].join(' ').toLowerCase();
+      return el('button', {
+        type: 'button', class: 'logs-list-item' + (active ? ' is-active' : ''),
+        dataset: { kind: 'archive', search: search },
+        role: 'listitem', 'aria-pressed': active ? 'true' : 'false',
+        onclick: function () { selectRawArchive(a.name || ''); }
+      },
+        el('span', { class: 'logs-item-title', text: a.name || '—' }),
+        el('span', { class: 'logs-item-sub', text: fmtDateTime(a.mtime) + ' · ' + fmtBytes(a.size) })
+      );
+    });
+    var listNodes = [currentItem, el('div', { class: 'logs-list-section', id: 'raw-archive-label', text: '历史归档（' + archives.length + '）' })].concat(archiveItems);
+    var searchInput = el('input', {
+      class: 'field logs-filter-input', id: 'raw-log-filter', type: 'search',
+      placeholder: '筛选名称或日期', 'aria-label': '筛选日志列表',
+      oninput: function (e) { state.rawQuery = e.target.value || ''; applyRawFilter(); }
+    });
+    searchInput.value = state.rawQuery || '';
+    var kindSel = el('select', { class: 'field logs-filter-select', id: 'raw-log-kind', 'aria-label': '按日志类型筛选', onchange: function (e) { state.rawKind = e.target.value || 'all'; applyRawFilter(); } },
+      el('option', { value: 'all' }, '全部（当前 + 归档）'),
+      el('option', { value: 'current' }, '仅当前日志'),
+      el('option', { value: 'archive' }, '仅历史归档'));
+    kindSel.value = state.rawKind || 'all';
+    return el('aside', { class: 'card logs-list-pane', 'aria-label': '日志文件列表' },
+      el('div', { class: 'logs-list-head' },
+        el('div', { class: 'logs-list-title' },
+          el('span', { text: '日志列表' }),
+          el('span', { class: 'logs-list-count', id: 'raw-list-count', text: '当前日志 + ' + archives.length + ' 份归档' })),
+        searchInput,
+        kindSel),
+      el('div', { class: 'logs-list-scroll', id: 'raw-list-items', role: 'list', 'aria-label': '日志与历史归档' }, listNodes),
+      el('div', { class: 'logs-list-empty', id: 'raw-list-empty', hidden: true, text: '没有匹配的日志，调整筛选条件试试。' })
+    );
+  }
+
+  function renderRawDetailPane() {
+    var logs = state.data.logs || {};
+    var archives = logs.archives || [];
+    var pane = el('div', { class: 'logs-detail-pane', id: 'raw-detail-pane' }, logsBackButton());
+    if (state.rawArchive) {
+      var selected = state.rawArchive;
+      var meta = null;
+      archives.forEach(function (a) { if (a.name === selected) meta = a; });
+      var head = el('section', { class: 'card log-detail-card' },
+        el('div', { class: 'logs-detail-head' },
+          el('div', { class: 'row-main' },
+            el('span', { class: 'row-title', text: selected }),
+            el('span', { class: 'row-sub', text: (meta ? fmtDateTime(meta.mtime) + ' · ' + fmtBytes(meta.size) + ' · ' : '') + '历史归档 · 只读' })),
+          el('a', {
+            class: 'btn btn--plain btn--compact',
+            href: BASE + (meta && meta.download_url ? meta.download_url : ('api/logs/archive?name=' + encodeURIComponent(selected))),
+            download: selected, title: '下载这份归档日志'
+          }, '下载归档')));
+      pane.appendChild(head);
+      var text, metaText;
+      if (state.rawArchiveLoading) {
+        text = '正在读取归档日志…';
+        metaText = '加载中';
+      } else if (state.rawArchiveError) {
+        text = '读取失败：' + state.rawArchiveError;
+        metaText = '读取失败';
+      } else {
+        text = state.rawArchiveText || '（归档日志为空）';
+        metaText = state.rawArchiveTruncated ? ('最近 1500 行 / 共 ' + state.rawArchiveLines + ' 行') : (state.rawArchiveLines + ' 行');
+      }
+      pane.appendChild(logTerminalWrap(selected, metaText, 'log-archive-stream', text, true));
+      pane.appendChild(el('p', { class: 'form-hint', text: '历史归档是只读静态内容；查看实时日志请选择左侧「当前日志」。' }));
+      return pane;
+    }
     var lines = logs.lines || [];
     var has = !!(logs.exists && lines.length);
-    out.push(el('pre', { class: 'log-block log-stream', id: 'log-stream', tabindex: '0', 'aria-label': '最近 300 行运行日志', hidden: !has, text: lines.join('\n') }));
-    out.push(el('div', { class: 'card', id: 'log-empty', hidden: has },
+    pane.appendChild(logControlCard());
+    pane.appendChild(logTerminalWrap('logs/claimer.log', '实时 · ' + (logs.exists ? fmtBytes(logs.size) : '尚未生成'), 'log-stream', lines.join('\n'), has));
+    pane.appendChild(el('div', { class: 'card', id: 'log-empty', hidden: has },
       el('p', { class: 't-subhead t-secondary', text: logs.exists === false ? '日志文件还未生成，守护进程运行后会自动出现；本页会实时刷新。' : '当前日志文件为空，新的运行日志会在几秒内自动显示。' }),
       el('p', { class: 'form-hint', text: logs.path || '' })));
-    out.push(el('p', { class: 'form-hint', id: 'log-stream-foot', text: has
+    pane.appendChild(el('p', { class: 'form-hint', id: 'log-stream-foot', text: has
       ? ('显示最近 ' + lines.length + ' 行（自动跟随最新日志，向上翻阅时不会跳回底部）')
       : '当前日志文件 ' + (logs.path || 'logs/claimer.log') }));
-    var archives = logs.archives || [];
-    out.push(el('div', { class: 'list-section-header row-between' },
-      el('span', { id: 'log-archive-title', text: '历史归档（' + archives.length + '）' })));
-    var wrap = el('div', { id: 'log-archives-wrap' }, archiveNodes(logs));
-    wrap.dataset.archiveSig = archives.map(function (a) { return a.name + ':' + a.size; }).join(',');
-    out.push(wrap);
+    return pane;
   }
 
   function renderLogs() {
     var view = $('#view');
+    if (!view) return;
     var out = [];
     out.push(el('div', { class: 'segmented', role: 'group', 'aria-label': '日志类型' },
       el('button', { type: 'button', 'aria-pressed': state.logsSeg === 'raw' ? 'true' : 'false', onclick: function () { setLogsSeg('raw'); } }, '纯日志'),
       el('button', { type: 'button', 'aria-pressed': state.logsSeg === 'journal' ? 'true' : 'false', onclick: function () { setLogsSeg('journal'); } }, '每一步截图日志')));
-    out.push(logControlCard());
+    var wb = el('div', { class: 'logs-workbench' + (state.logsDetailOpen ? ' is-detail' : ''), id: 'logs-workbench' });
+    wb.dataset.archiveSig = archivesSig(state.data.logs || {});
     if (state.logsSeg === 'raw') {
-      renderRawLogNodes(out);
+      wb.appendChild(renderRawListPane());
+      wb.appendChild(renderRawDetailPane());
     } else {
-      renderJournalSection(out);
+      wb.appendChild(renderJournalListPane());
+      wb.appendChild(renderJournalDetailPane());
     }
+    out.push(wb);
     setChildren(view, out);
     updateLogHeaderLeaves();
     if (state.logsSeg === 'raw') {
+      applyRawFilter();
+      if (!state.rawArchive) {
+        var pre = $('#log-stream');
+        if (pre && state.logsAuto) pre.scrollTop = pre.scrollHeight;
+      }
+    } else {
+      applyJournalFilter();
+    }
+  }
+
+  function renderLogsKeepFocus() {
+    var active = document.activeElement;
+    var id = active && active.id ? active.id : '';
+    var pos = null;
+    try { if (active && active.selectionStart !== null && active.selectionStart !== undefined) pos = active.selectionStart; } catch (e) { pos = null; }
+    renderLogs();
+    if (id) {
+      var node = document.getElementById(id);
+      if (node) {
+        try {
+          node.focus();
+          if (pos !== null && node.setSelectionRange) node.setSelectionRange(pos, pos);
+        } catch (e) { /* 忽略恢复焦点失败 */ }
+      }
+    }
+  }
+
+  function replaceLogsDetail() {
+    var old = document.querySelector('.logs-detail-pane');
+    if (!old || !old.parentNode) return;
+    var next = state.logsSeg === 'raw' ? renderRawDetailPane() : renderJournalDetailPane();
+    old.parentNode.replaceChild(next, old);
+    if (state.logsSeg === 'raw' && !state.rawArchive) {
       var pre = $('#log-stream');
       if (pre && state.logsAuto) pre.scrollTop = pre.scrollHeight;
     }
   }
 
+  function loadRawArchive(name) {
+    fetch(BASE + 'api/logs/archive?name=' + encodeURIComponent(name) + '&inline=1', { cache: 'no-store', headers: { 'Accept': 'text/plain' } })
+      .then(function (res) {
+        if (!res.ok) {
+          return res.json().catch(function () { return {}; }).then(function (body) {
+            throw new Error((body && (body.message || body.error)) || ('读取归档失败（HTTP ' + res.status + '）'));
+          });
+        }
+        return res.text();
+      })
+      .then(function (text) {
+        if (state.rawArchive !== name) return;
+        var lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+        if (lines.length && lines[lines.length - 1] === '') lines.pop();
+        state.rawArchiveLines = lines.length;
+        state.rawArchiveTruncated = lines.length > 1500;
+        state.rawArchiveText = (state.rawArchiveTruncated ? lines.slice(-1500) : lines).join('\n');
+        state.rawArchiveLoading = false;
+      })
+      .catch(function (err) {
+        if (state.rawArchive !== name) return;
+        state.rawArchiveError = err.message || '读取归档失败';
+        state.rawArchiveLoading = false;
+      })
+      .then(function () {
+        if (state.tab === 'logs' && state.logsSeg === 'raw' && state.rawArchive === name) replaceLogsDetail();
+      });
+  }
+
+  function selectRawArchive(name) {
+    state.logsDetailOpen = true;
+    if ((state.rawArchive || '') === (name || '')) { renderLogs(); return; }
+    state.rawArchive = name || '';
+    state.rawArchiveText = null;
+    state.rawArchiveError = '';
+    state.rawArchiveLines = 0;
+    state.rawArchiveTruncated = false;
+    state.rawArchiveLoading = !!name;
+    renderLogs();
+    if (name) loadRawArchive(name);
+  }
+
   function setLogsSeg(seg) {
     if (state.logsSeg === seg) return;
     state.logsSeg = seg;
+    state.logsDetailOpen = false;
     renderLogs();
     refreshActiveLogs(true);
   }
@@ -1707,6 +1975,10 @@
   }
 
   function updateRawLogDom(logs) {
+    if (state.rawArchive) return;
+    var wb = $('#logs-workbench');
+    if (!wb) { renderLogs(); return; }
+    if (wb.dataset.archiveSig !== archivesSig(logs)) { renderLogs(); return; }
     var pre = $('#log-stream');
     if (!pre) { renderLogs(); return; }
     var lines = logs.lines || [];
@@ -1722,16 +1994,9 @@
     if (foot) foot.textContent = has
       ? ('显示最近 ' + lines.length + ' 行（自动跟随最新日志，向上翻阅时不会跳回底部）')
       : ('当前日志文件 ' + (logs.path || 'logs/claimer.log'));
+    var meta = document.querySelector('#raw-detail-pane .log-terminal-meta');
+    if (meta) meta.textContent = '实时 · ' + (logs.exists ? fmtBytes(logs.size) : '尚未生成');
     updateLogHeaderLeaves();
-    var archives = logs.archives || [];
-    var archSig = archives.map(function (a) { return a.name + ':' + a.size; }).join(',');
-    var wrap = $('#log-archives-wrap');
-    if (wrap && wrap.dataset.archiveSig !== archSig) {
-      wrap.dataset.archiveSig = archSig;
-      setChildren(wrap, archiveNodes(logs));
-      var title = $('#log-archive-title');
-      if (title) title.textContent = '历史归档（' + archives.length + '）';
-    }
   }
 
   function refreshLogsLive(force) {
@@ -1744,9 +2009,28 @@
       state.logsSig = logSignature(data);
       state.logsLastFetch = Date.now();
       if (state.tab === 'logs' && state.logsSeg === 'raw') {
-        if (!document.getElementById('log-stream')) renderLogs();
-        else if (force || state.logsSig !== oldSig) updateRawLogDom(data);
-        else updateLogHeaderLeaves();
+        var wb = $('#logs-workbench');
+        if (!wb) { renderLogs(); }
+        else if (state.rawArchive) {
+          var archives = data.archives || [];
+          var still = archives.some(function (a) { return a.name === state.rawArchive; });
+          if (!still) {
+            state.rawArchive = '';
+            state.rawArchiveText = null;
+            state.rawArchiveError = '';
+            state.rawArchiveLoading = false;
+            renderLogs();
+            toast('所选归档已被清理，已切回当前日志', 'info');
+          } else if (wb.dataset.archiveSig !== archivesSig(data)) {
+            renderLogs();
+          } else {
+            updateLogHeaderLeaves();
+          }
+        } else if (force || state.logsSig !== oldSig) {
+          updateRawLogDom(data);
+        } else {
+          updateLogHeaderLeaves();
+        }
       }
     }).catch(function (err) {
       if (force) toast(err.message || '刷新日志失败', 'bad');
@@ -1764,7 +2048,8 @@
         state.journalSig = journalSignature();
         state.logsLastFetch = Date.now();
         if (state.tab === 'logs' && state.logsSeg === 'journal') {
-          if (!document.getElementById('logs-control-card') || force || state.journalSig !== oldSig) renderLogs();
+          if (!document.getElementById('logs-workbench')) renderLogs();
+          else if (force || state.journalSig !== oldSig) renderLogsKeepFocus();
           else updateLogHeaderLeaves();
         }
       });
@@ -1788,6 +2073,10 @@
       state.data.logs = res;
       state.logsSig = logSignature(res);
       state.logsLastFetch = Date.now();
+      state.rawArchive = '';
+      state.rawArchiveText = null;
+      state.rawArchiveError = '';
+      state.rawArchiveLoading = false;
       toast(res.message || '日志已切割归档', 'ok', 5500);
       renderLogs();
     }).catch(function (err) {
@@ -2067,74 +2356,118 @@
     }, 4000);
   }
 
+function settingsNavCategories(s) {
+    var sch = s.schedule || {};
+    var times = s.run_times_text || (s.run_times || []).join(',') || '未设置';
+    var login = (state.data.overview && state.data.overview.login) || {};
+    var loginSub = login.checked
+      ? (login.state === 'logged_in' ? '当前已登录 Epic' : '当前未登录，需重新检测或导入')
+      : '从 Ego / Chrome 导入 Cookie';
+    var keepDays = Number(s.journal_retention_days);
+    return [
+      { id: 'schedule', title: '定时任务', sub: '每日 ' + times },
+      { id: 'claim', title: '领取行为', sub: '超时 ' + s.page_timeout + 's / ' + s.claim_timeout + 's · 缓存 ' + s.library_cache_hours + 'h' },
+      { id: 'login', title: 'Epic 登录态', sub: loginSub },
+      { id: 'notify', title: '通知与心跳', sub: (s.webhook_configured ? '统一渠道已配置' : '统一渠道未配置') + ' · ' + (s.heartbeat_enabled ? '心跳每 ' + s.heartbeat_interval_min + ' 分钟' : '心跳关闭') },
+      { id: 'logs', title: '日志与归档', sub: '每 ' + s.log_rotate_hours + ' 小时切割 · 保留 ' + s.log_keep_files + ' 份 · 轨迹 ' + (keepDays === 0 ? '不限天数' : keepDays + ' 天') },
+      { id: 'agent', title: 'Agent API', sub: '高权限临时 Key 与独立监听端口' }
+    ];
+  }
+
+  function isNarrowLayout() {
+    try { return !!(window.matchMedia && window.matchMedia('(max-width: 899px)').matches); }
+    catch (e) { return false; }
+  }
+
+  function setSettingsCat(cat, open) {
+    state.settingsCat = cat || 'schedule';
+    if (open === false) state.settingsDetailOpen = false;
+    else if (open && isNarrowLayout()) state.settingsDetailOpen = true;
+    var wb = document.querySelector('.settings-workbench');
+    if (!wb) return;
+    wb.classList.toggle('is-detail', !!state.settingsDetailOpen);
+    Array.prototype.forEach.call(wb.querySelectorAll('.settings-nav-item'), function (btn) {
+      var active = btn.dataset.settingsCat === state.settingsCat;
+      btn.classList.toggle('is-active', active);
+      if (active) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
+    });
+    Array.prototype.forEach.call(wb.querySelectorAll('.settings-panel'), function (panel) {
+      panel.hidden = panel.dataset.settingsCat !== state.settingsCat;
+    });
+    if (open && isNarrowLayout()) {
+      try { window.scrollTo(0, 0); } catch (e) { /* 忽略滚动失败 */ }
+    }
+  }
+
   function renderSettingsFromData() {
     var view = $('#view');
     var s = state.data.settings;
     if (!s) { renderView(); return; }
-    var out = [];
     var sch = s.schedule || {};
+    var categories = settingsNavCategories(s);
+    var active = state.settingsCat || 'schedule';
+    if (!categories.some(function (c) { return c.id === active; })) active = 'schedule';
+    state.settingsCat = active;
 
-    // 定时任务
-    out.push(el('h2', { class: 'list-section-header', text: '定时任务' }));
+    // ---- 定时任务 ----
     var runInput = el('input', { class: 'field', id: 'set-run-times', type: 'text', inputmode: 'numeric', value: s.run_times_text || (s.run_times || []).join(','), placeholder: '例如 09:20,21:20', autocomplete: 'off' });
     runInput.addEventListener('input', function () { state.settingsDirty = true; });
     var upcomingList = el('ul', { class: 'run-list' }, (sch.upcoming_runs || []).map(function (r, idx) {
       return el('li', { class: idx === 0 ? 'is-next' : '', text: (idx === 0 ? '下次 ' : '') + fmtShort(new Date(r.epoch * 1000)) });
     }));
-    out.push(el('div', { class: 'list' },
-      formRow('set-run-times', '每日检查时间', '24 小时制 HH:MM，多个用逗号分隔（最多 12 个）', runInput),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '下次自动检查' }), el('small', { text: '按当前时间来算，保存后立即重排' })),
-        el('span', { class: 'static-value is-long', text: whenText(sch.next_run_at) })),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label', style: { flex: '1' } }, el('span', { text: '接下来 5 次检查时间' }), upcomingList)),
-      formRow('set-retry', '失败重试间隔（分钟）', '有失败项或未完成时，按这个间隔再次尝试（5–10080）', numberInput('set-retry', s.retry_cooldown_min, 5, 10080))
-    ));
+    var schedulePanel = [
+      el('h2', { class: 'list-section-header', text: '定时任务' }),
+      el('div', { class: 'list' },
+        formRow('set-run-times', '每日检查时间', '24 小时制 HH:MM，多个用逗号分隔（最多 12 个）', runInput),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '下次自动检查' }), el('small', { text: '按当前时间来算，保存后立即重排' })),
+          el('span', { class: 'static-value is-long', text: whenText(sch.next_run_at) })),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label', style: { flex: '1' } }, el('span', { text: '接下来 5 次检查时间' }), upcomingList)),
+        formRow('set-retry', '失败重试间隔（分钟）', '有失败项或未完成时，按这个间隔再次尝试（5–10080）', numberInput('set-retry', s.retry_cooldown_min, 5, 10080))
+      )
+    ];
 
-    // Epic 登录态导入（用 Ego / Chrome 的登录信息替换飞牛 Chrome 浏览器的登录态）
-    out.push(el('h2', { class: 'list-section-header', text: 'Epic 登录态（从 Ego / Chrome 导入）' }));
+    // ---- 领取行为 ----
+    var claimPanel = [
+      el('h2', { class: 'list-section-header', text: '领取行为' }),
+      el('div', { class: 'list' },
+        formRow('set-page-timeout', '页面加载超时（秒）', '等待 Epic 结算页打开的最长时间（10–300）', numberInput('set-page-timeout', s.page_timeout, 10, 300)),
+        formRow('set-claim-timeout', '下单等待超时（秒）', '点击下单后等待成功提示的最长时间（20–600）', numberInput('set-claim-timeout', s.claim_timeout, 20, 600)),
+        formRow('set-library-cache', '账号库缓存时长（小时）', '登录后读取 Epic 订单历史核对是否已在库，期限内复用 library.json 不重复探测；0 表示每次刷新（0–168）', numberInput('set-library-cache', s.library_cache_hours, 0, 168)),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '试运行（DRY_RUN）' }), el('small', { text: '只走到下单按钮，不真正点击下单，用于测试流程' })),
+          switchControl('set-dry-run', '试运行（不真正点击下单）', !!s.dry_run)),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '复用浏览器的 Epic 登录态' }), el('small', { text: 'CDP 地址：' + (s.cdp_base || '—') + ' · 区域 ' + (s.country || 'CN') + ' · 语言 ' + (s.locale || 'zh-CN') })),
+          el('span', { class: 'static-value', text: '自动' }))
+      )
+    ];
+
+    // ---- Epic 登录态导入 ----
     var cookieFile = el('input', {
       class: 'field file-field', id: 'set-cookie-file', type: 'file', accept: '.json,application/json',
       'aria-describedby': 'import-status'
     });
     var importBtn = el('button', { type: 'button', class: 'btn btn--tinted', onclick: function () { importCookies(importBtn); } }, '导入登录态');
-    out.push(el('div', { class: 'list' },
-      el('div', { class: 'import-block' },
-        el('p', { class: 'import-text', text: '在飞牛「Chrome 浏览器」里过不了 Epic 登录验证时，可以用本机 Ego / Chrome 已登录的 Cookie 替换过去。Cookie 只写入飞牛 Chrome 浏览器，不会保存到 NAS 磁盘或日志里。' }),
-        el('ol', { class: 'import-steps' },
-          el('li', { text: '在 Ego / Chrome 打开 store.epicgames.com 登录 Epic，确认右上角能看到账号头像，然后关闭浏览器窗口' }),
-          el('li', {}, '在电脑的项目目录运行 ', el('code', { class: 'code-inline', text: 'python scripts/export_epic_cookies.py --browser ego --output epic-cookies.json' })),
-          el('li', { text: '回到本页选择生成的 epic-cookies.json，点「导入登录态」；约 10–45 秒后自动验证是否已登录 Epic' })),
-        el('div', { class: 'import-row' },
-          el('label', { class: 'visually-hidden', for: 'set-cookie-file', text: '选择导出的 Epic Cookie JSON 文件' }),
-          cookieFile,
-          importBtn))));
-    out.push(el('p', { class: 'import-status', id: 'import-status', role: 'status', 'aria-live': 'polite', text: '尚未导入。请选择从 Ego / Chrome 导出的 epic-cookies.json。' }));
+    var loginPanel = [
+      el('h2', { class: 'list-section-header', text: 'Epic 登录态（从 Ego / Chrome 导入）' }),
+      el('div', { class: 'list' },
+        el('div', { class: 'import-block' },
+          el('p', { class: 'import-text', text: '在飞牛「Chrome 浏览器」里过不了 Epic 登录验证时，可以用本机 Ego / Chrome 已登录的 Cookie 替换过去。Cookie 只写入飞牛 Chrome 浏览器，不会保存到 NAS 磁盘或日志里。' }),
+          el('ol', { class: 'import-steps' },
+            el('li', { text: '在 Ego / Chrome 打开 store.epicgames.com 登录 Epic，确认右上角能看到账号头像，然后关闭浏览器窗口' }),
+            el('li', {}, '在电脑的项目目录运行 ', el('code', { class: 'code-inline', text: 'python scripts/export_epic_cookies.py --browser ego --output epic-cookies.json' })),
+            el('li', { text: '回到本页选择生成的 epic-cookies.json，点「导入登录态」；约 10–45 秒后自动验证是否已登录 Epic' })),
+          el('div', { class: 'import-row' },
+            el('label', { class: 'visually-hidden', for: 'set-cookie-file', text: '选择导出的 Epic Cookie JSON 文件' }),
+            cookieFile,
+            importBtn))),
+      el('p', { class: 'import-status', id: 'import-status', role: 'status', 'aria-live': 'polite', text: '尚未导入。请选择从 Ego / Chrome 导出的 epic-cookies.json。' })
+    ];
 
-    // 领取行为
-    out.push(el('h2', { class: 'list-section-header', text: '领取行为' }));
-    out.push(el('div', { class: 'list' },
-      formRow('set-page-timeout', '页面加载超时（秒）', '等待 Epic 结算页打开的最长时间（10–300）', numberInput('set-page-timeout', s.page_timeout, 10, 300)),
-      formRow('set-claim-timeout', '下单等待超时（秒）', '点击下单后等待成功提示的最长时间（20–600）', numberInput('set-claim-timeout', s.claim_timeout, 20, 600)),
-      formRow('set-library-cache', '账号库缓存时长（小时）', '登录后读取 Epic 订单历史核对是否已在库，期限内复用 library.json 不重复探测；0 表示每次刷新（0–168）', numberInput('set-library-cache', s.library_cache_hours, 0, 168)),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '试运行（DRY_RUN）' }), el('small', { text: '只走到下单按钮，不真正点击下单，用于测试流程' })),
-        switchControl('set-dry-run', '试运行（不真正点击下单）', !!s.dry_run)),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '复用浏览器的 Epic 登录态' }), el('small', { text: 'CDP 地址：' + (s.cdp_base || '—') + ' · 区域 ' + (s.country || 'CN') + ' · 语言 ' + (s.locale || 'zh-CN') })),
-        el('span', { class: 'static-value', text: '自动' }))
-    ));
-
-    // 日志与归档
-    out.push(el('h2', { class: 'list-section-header', text: '日志与归档' }));
-    out.push(el('div', { class: 'list' },
-      formRow('set-log-rotate', '日志切割周期（小时）', '纯日志到期自动归档到 logs/archive/ 并开始新文件（1–168）', numberInput('set-log-rotate', s.log_rotate_hours, 1, 168)),
-      formRow('set-log-keep', '归档保留份数', '历史归档超出后自动清理最旧的（1–100）', numberInput('set-log-keep', s.log_keep_files, 1, 100)),
-      formRow('set-journal-keep-days', '步骤截图日志保留天数', '每一步截图日志按天数清理；0 表示不按天数清理，仅按次数保留最近 30 次（0–365）', numberInput('set-journal-keep-days', s.journal_retention_days, 0, 365))
-    ));
-
-    // Webhook Hub 通知渠道
-    out.push(el('h2', { class: 'list-section-header', text: '通知渠道（Webhook Hub）' }));
+    // ---- 通知与心跳 ----
     var hookInput = el('input', {
       class: 'field', id: 'set-webhook', type: 'password', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
       placeholder: s.webhook_configured ? '已保存：' + s.webhook_masked + '（留空保持不变）' : 'http://<Webhook Hub 地址>/hook/epic-claimer/<Token>',
@@ -2151,61 +2484,96 @@
     clearBtn.disabled = !s.webhook_configured;
     var clearSpecialBtn = el('button', { type: 'button', class: 'btn btn--danger', onclick: function () { armClear(clearSpecialBtn, 'special'); } }, '清除');
     clearSpecialBtn.disabled = !s.webhook_special_configured;
-    out.push(el('div', { class: 'list' },
-      formRow('set-webhook', '统一通知渠道', '所有开启事件的默认接收 URL（推荐用 Webhook Hub 的 epic-claimer 会话）；留空表示不修改', hookInput),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '统一渠道状态' }), el('small', { text: s.webhook_configured ? '已配置：' + s.webhook_masked : '未配置，通知只写本地日志' })),
-        clearBtn),
-      formRow('set-webhook-special', '特殊告警渠道（可选）', '给「登录丢失 / 无法访问」额外加一个渠道，例如更醒目的邮箱 / PushPlus 会话；统一渠道仍会照常发送', specialInput),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '特殊渠道状态' }), el('small', { text: s.webhook_special_configured ? '已配置：' + s.webhook_special_masked : '未配置（仅用统一渠道）' })),
-        clearSpecialBtn)
-    ));
-
-    // 通知事件（每个事件独立开关）
-    out.push(el('h2', { class: 'list-section-header', text: '通知事件（独立开关）' }));
     var specialHint = s.webhook_special_configured ? '' : '（先配置特殊渠道 URL 才会生效）';
-    out.push(el('div', { class: 'list' },
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '领取成功' }), el('small', { text: '成功领到新游戏时通知统一渠道' })),
-        switchControl('set-notify-success', '领取成功通知', !!s.notify_success)),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '领取失败' }), el('small', { text: '下单失败 / 找不到按钮 / 超时 / 脚本异常等' })),
-        switchControl('set-notify-failure', '领取失败通知', !!s.notify_failure)),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '登录丢失' }), el('small', { text: 'Epic 未登录或被安全验证拦截，通知统一渠道' })),
-        switchControl('set-notify-login-lost', '登录丢失通知', !!s.notify_login_lost)),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '无法访问' }), el('small', { text: 'Epic 免费列表接口失败或 Chrome 浏览器 CDP 不可达，通知统一渠道' })),
-        switchControl('set-notify-unreachable', '无法访问通知', !!s.notify_unreachable)),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '登录丢失 → 特殊渠道' }), el('small', { text: '额外发到特殊告警渠道' + specialHint })),
-        switchControl('set-notify-special-login-lost', '登录丢失特殊渠道', !!s.notify_special_login_lost)),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '无法访问 → 特殊渠道' }), el('small', { text: '额外发到特殊告警渠道' + specialHint })),
-        switchControl('set-notify-special-unreachable', '无法访问特殊渠道', !!s.notify_special_unreachable)),
-      formRow('set-notify-cooldown', '相同事件通知冷却（小时）', '同一事件 / 原因重复触发时的静默时长，0 表示每次都推送（0–720）', numberInput('set-notify-cooldown', s.notify_cooldown_hours, 0, 720))
-    ));
+    var notifyPanel = [
+      el('h2', { class: 'list-section-header', text: '通知渠道（Webhook Hub）' }),
+      el('div', { class: 'list' },
+        formRow('set-webhook', '统一通知渠道', '所有开启事件的默认接收 URL（推荐用 Webhook Hub 的 epic-claimer 会话）；留空表示不修改', hookInput),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '统一渠道状态' }), el('small', { text: s.webhook_configured ? '已配置：' + s.webhook_masked : '未配置，通知只写本地日志' })),
+          clearBtn),
+        formRow('set-webhook-special', '特殊告警渠道（可选）', '给「登录丢失 / 无法访问」额外加一个渠道，例如更醒目的邮箱 / PushPlus 会话；统一渠道仍会照常发送', specialInput),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '特殊渠道状态' }), el('small', { text: s.webhook_special_configured ? '已配置：' + s.webhook_special_masked : '未配置（仅用统一渠道）' })),
+          clearSpecialBtn)),
+      el('h2', { class: 'list-section-header', text: '通知事件（独立开关）' }),
+      el('div', { class: 'list' },
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '领取成功' }), el('small', { text: '成功领到新游戏时通知统一渠道' })),
+          switchControl('set-notify-success', '领取成功通知', !!s.notify_success)),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '领取失败' }), el('small', { text: '下单失败 / 找不到按钮 / 超时 / 脚本异常等' })),
+          switchControl('set-notify-failure', '领取失败通知', !!s.notify_failure)),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '登录丢失' }), el('small', { text: 'Epic 未登录或被安全验证拦截，通知统一渠道' })),
+          switchControl('set-notify-login-lost', '登录丢失通知', !!s.notify_login_lost)),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '无法访问' }), el('small', { text: 'Epic 免费列表接口失败或 Chrome 浏览器 CDP 不可达，通知统一渠道' })),
+          switchControl('set-notify-unreachable', '无法访问通知', !!s.notify_unreachable)),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '登录丢失 → 特殊渠道' }), el('small', { text: '额外发到特殊告警渠道' + specialHint })),
+          switchControl('set-notify-special-login-lost', '登录丢失特殊渠道', !!s.notify_special_login_lost)),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '无法访问 → 特殊渠道' }), el('small', { text: '额外发到特殊告警渠道' + specialHint })),
+          switchControl('set-notify-special-unreachable', '无法访问特殊渠道', !!s.notify_special_unreachable)),
+        formRow('set-notify-cooldown', '相同事件通知冷却（小时）', '同一事件 / 原因重复触发时的静默时长，0 表示每次都推送（0–720）', numberInput('set-notify-cooldown', s.notify_cooldown_hours, 0, 720))),
+      el('h2', { class: 'list-section-header', text: '心跳（失联监测）' }),
+      el('div', { class: 'list' },
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '定时向统一渠道发送心跳' }), el('small', { text: '参考 clawhunt_vm：Webhook Hub 定时检查「最近 10 分钟没有心跳」时告警，用来发现应用停止运行 / NAS 断网' })),
+          switchControl('set-heartbeat-enabled', '发送心跳', !!s.heartbeat_enabled)),
+        formRow('set-heartbeat-interval', '心跳间隔（分钟）', '建议 5 分钟（1–1440）；Webhook Hub 心跳任务按 */5 检查最近 10 分钟', numberInput('set-heartbeat-interval', s.heartbeat_interval_min, 1, 1440)),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '心跳接收地址' }), el('small', { text: '使用上面的统一通知渠道 URL（WEBHOOK_URL）' })),
+          el('span', { class: 'static-value', text: s.webhook_configured ? '统一渠道' : '未配置' })))
+    ];
 
-    // 心跳
-    out.push(el('h2', { class: 'list-section-header', text: '心跳（失联监测）' }));
-    out.push(el('div', { class: 'list' },
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '定时向统一渠道发送心跳' }), el('small', { text: '参考 clawhunt_vm：Webhook Hub 定时检查「最近 10 分钟没有心跳」时告警，用来发现应用停止运行 / NAS 断网' })),
-        switchControl('set-heartbeat-enabled', '发送心跳', !!s.heartbeat_enabled)),
-      formRow('set-heartbeat-interval', '心跳间隔（分钟）', '建议 5 分钟（1–1440）；Webhook Hub 心跳任务按 */5 检查最近 10 分钟', numberInput('set-heartbeat-interval', s.heartbeat_interval_min, 1, 1440)),
-      el('div', { class: 'form-static' },
-        el('div', { class: 'static-label' }, el('span', { text: '心跳接收地址' }), el('small', { text: '使用上面的统一通知渠道 URL（WEBHOOK_URL）' })),
-        el('span', { class: 'static-value', text: s.webhook_configured ? '统一渠道' : '未配置' }))
-    ));
+    // ---- 日志与归档 ----
+    var logsPanel = [
+      el('h2', { class: 'list-section-header', text: '日志与归档' }),
+      el('div', { class: 'list' },
+        formRow('set-log-rotate', '日志切割周期（小时）', '纯日志到期自动归档到 logs/archive/ 并开始新文件（1–168）', numberInput('set-log-rotate', s.log_rotate_hours, 1, 168)),
+        formRow('set-log-keep', '归档保留份数', '历史归档超出后自动清理最旧的（1–100）', numberInput('set-log-keep', s.log_keep_files, 1, 100)),
+        formRow('set-journal-keep-days', '步骤截图日志保留天数', '每一步截图日志按天数清理；0 表示不按天数清理，仅按次数保留最近 30 次（0–365）', numberInput('set-journal-keep-days', s.journal_retention_days, 0, 365))
+      )
+    ];
 
-    // Agent API 高权限密钥（独立挂载点，增删 Key 时只重绘这一段，不影响未保存的表单改动）
-    out.push(el('div', { id: 'agent-keys-section' }));
+    // ---- Agent API ----
+    var agentPanel = [el('div', { id: 'agent-keys-section' })];
+
+    var panels = { schedule: schedulePanel, claim: claimPanel, login: loginPanel, notify: notifyPanel, logs: logsPanel, agent: agentPanel };
+
+    var navButtons = categories.map(function (c) {
+      var isActive = c.id === active;
+      return el('button', {
+        type: 'button', class: 'settings-nav-item' + (isActive ? ' is-active' : ''),
+        dataset: { settingsCat: c.id }, 'aria-current': isActive ? 'page' : null,
+        onclick: function () { setSettingsCat(c.id, true); }
+      },
+        el('span', { class: 'settings-nav-main' },
+          el('span', { class: 'settings-nav-title', text: c.title }),
+          el('span', { class: 'settings-nav-chevron', 'aria-hidden': 'true', text: '›' })),
+        el('span', { class: 'settings-nav-sub', text: c.sub })
+      );
+    });
 
     var saveBtn = el('button', { type: 'button', class: 'btn btn--prominent btn--block', onclick: function () { saveSettings(saveBtn); } }, '保存设置');
-    out.push(el('div', { class: 'form-actions' }, saveBtn, el('p', { class: 'form-hint', text: '配置文件：' + (s.env_file || 'epic-claimer.env') + '。保存后立即生效，不需要重启应用。' })));
+    var panelNodes = Object.keys(panels).map(function (id) {
+      return el('section', { class: 'settings-panel', dataset: { settingsCat: id }, hidden: id !== active, 'aria-label': id }, panels[id]);
+    });
 
-    setChildren(view, out);
+    var workbench = el('div', { class: 'settings-workbench' + (state.settingsDetailOpen ? ' is-detail' : ''), id: 'settings-workbench' },
+      el('nav', { class: 'card settings-nav', 'aria-label': '设置分类' }, navButtons),
+      el('div', { class: 'settings-detail' },
+        el('button', { type: 'button', class: 'btn btn--plain btn--compact settings-back', onclick: function () { setSettingsCat(state.settingsCat, false); } }, '‹ 返回设置'),
+        panelNodes,
+        el('div', { class: 'form-actions settings-savebar' },
+          saveBtn,
+          el('p', { class: 'form-hint', text: '配置文件：' + (s.env_file || 'epic-claimer.env') + '。保存后立即生效，不需要重启应用。' }))
+      )
+    );
+
+    setChildren(view, [workbench]);
     renderAgentKeysSection();
   }
 

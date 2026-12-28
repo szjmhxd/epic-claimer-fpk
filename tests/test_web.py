@@ -599,6 +599,13 @@ class WebTests(BaseWebTest):
         self.assertIn("attachment", headers.get("Content-Disposition", ""))
         self.assertEqual(body.decode("utf-8"), "line-a\nline-b\nline-c\n")
 
+        # inline=1 供日志页右侧终端读取归档全文，不再附加下载头
+        code, headers, body = self.request("/api/logs/archive?name=" + name + "&inline=1")
+        self.assertEqual(code, 200)
+        self.assertIn("text/plain", headers.get("Content-Type", ""))
+        self.assertNotIn("attachment", headers.get("Content-Disposition", ""))
+        self.assertEqual(body.decode("utf-8"), "line-a\nline-b\nline-c\n")
+
         # 非 claimer-*.log 或目录穿越一律 404
         for bad in ("..%2Fclaimer.log", "..%2F..%2Fepic-claimer.env", "evil.log", ""):
             code, _, _ = self.request("/api/logs/archive?name=" + bad)

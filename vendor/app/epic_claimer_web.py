@@ -1318,7 +1318,10 @@ def make_handler(ctx):
                         if not found:
                             return self._json(404, {"ok": False, "error": "not found", "message": "日志归档不存在"})
                         full, ctype, name = found
-                        return self._serve_file(full, ctype, download_name=name, inline=False, head_only=head_only)
+                        # inline=1 供日志页在右侧终端区域读取归档全文；默认仍作为附件下载
+                        inline_view = (qs.get("inline") or [""])[0] in ("1", "true", "yes")
+                        return self._serve_file(full, ctype, download_name=None if inline_view else name,
+                                                inline=inline_view, head_only=head_only)
                     if path == "/api/overview":
                         return self._json(200, ctx.api_overview())
                     if path == "/api/history/free":
