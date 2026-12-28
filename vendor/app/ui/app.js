@@ -627,6 +627,8 @@
       libTag = el('span', { class: 'tag is-warn' }, icon('clock'), el('span', { text: '缓存可用 · 需登录刷新' }));
     } else if (lib.stale) {
       libTag = el('span', { class: 'tag is-warn' }, icon('clock'), el('span', { text: '缓存已过期' }));
+    } else if (lib.truncated) {
+      libTag = el('span', { class: 'tag is-warn' }, icon('alert'), el('span', { text: '已同步 · 未读完' }));
     } else {
       libTag = el('span', { class: 'tag is-ok' }, icon('checkCircle'), el('span', { text: '已同步' }));
     }
@@ -634,6 +636,7 @@
     if (libHas) {
       libMeta.push('上次同步 ' + fmtDateTime(lib.synced_at));
       libMeta.push('共 ' + (lib.count || 0) + ' 个条目');
+      if (lib.pages) libMeta.push('读取 ' + lib.pages + ' 页');
       if (lib.cache_hours) libMeta.push(lib.cache_hours + ' 小时内复用缓存');
       if (lib.source === 'epic_account_orders') libMeta.push('来源：Epic 订单历史');
     } else if (!syncing) {
@@ -645,6 +648,8 @@
       el('p', { class: 't-footnote t-secondary account-label', text: 'Epic 账号库（免费游戏核对）' }),
       el('div', { class: 'account-status-line' }, libTag),
       libMeta.length ? el('p', { class: 't-caption-1 t-secondary account-detail', text: libMeta.join(' · ') }) : null,
+      libHas && lib.truncated && !syncing ? el('p', { class: 't-caption-1 account-note' },
+        icon('info'), el('span', { text: '订单历史达到读取上限，可能仍有更早的领取记录未读完；可稍后点「刷新账号库」重试。' })) : null,
       libError ? el('p', { class: 't-caption-1 ' + (libErrorIsLogin ? 'account-note' : 'account-error') },
         icon(libErrorIsLogin ? 'info' : 'alert'), el('span', { text: libError })) : null
     );
@@ -939,7 +944,8 @@
       var login = ov.login || {};
       var lib = (hf && hf.library) || ov.library || {};
       if (lib.has_data) {
-        var noteText = '「已领取 / 已在库」已与 Epic 账号库核对 · 上次同步 ' + fmtDateTime(lib.synced_at) + '（' + (lib.count || 0) + ' 个条目）';
+        var noteText = '「已领取 / 已在库」已与 Epic 账号库核对 · 上次同步 ' + fmtDateTime(lib.synced_at) + '（' + (lib.count || 0) + ' 个条目' + (lib.pages ? ' · 读取 ' + lib.pages + ' 页' : '') + '）';
+        if (lib.truncated) noteText += ' · 订单历史未读完，更早的记录可能未包含';
         if (lib.stale) noteText += ' · 缓存已过期，可在「免费」页刷新';
         out.push(el('p', { class: 'history-library-note t-footnote t-secondary', text: noteText }));
       } else if (login.checked && login.state === 'logged_in') {
@@ -1001,23 +1007,37 @@
       var rows = (hc && hc.items) || [];
       if (!rows.length) {
         box.appendChild(el('div', { class: 'empty' }, icon('gift'),
-          el('span', { class: 'empty-title', text: '还没有用本软件领取过游戏' }),
-          el('span', { class: 't-footnote', text: '成功领取或确认已在库的游戏会按领取时间倒序显示在这里。' })));
+          el('span', { class: 'empty-title', text: '还没有领取记录' }),
+          el('span', { class: 't-footnote', text: '成功领取、确认已在库或 Epic 账号库里的游戏会显示在这里；先在「免费」页刷新账号库。' })));
         return;
       }
+      var libSynced = (hc && hc.library && hc.library.synced_at) || '';
       box.appendChild(el('div', { class: 'list' }, rows.map(function (h) {
         var isNew = h.status === 'claimed';
+        var isAccountLib = h.source === 'library' || h.status === 'in_library';
+        var rowSub;
+        if (isAccountLib) {
+          rowSub = '来自 Epic 账号库（订单历史）' + (libSynced ? ' · 同步于 ' + fmtDateTime(libSynced) : '');
+        } else {
+          rowSub = '领取于 ' + fmtNice(h.time) + (h.promo_end ? ' · 当期限免至 ' + fmtNice(h.promo_end) : '');
+        }
+        var rowTag = isAccountLib
+          ? el('span', { class: 'tag is-muted' }, icon('check'), el('span', { text: h.status_text || '账号库已拥有' }))
+          : el('span', { class: 'tag ' + (isNew ? 'is-ok' : 'is-muted') }, icon(isNew ? 'checkCircle' : 'check'), el('span', { text: h.status_text || (isNew ? '新领取' : '当时已在库') }));
         return el('div', { class: 'list-row' },
           thumb(h),
           el('div', { class: 'row-main' },
             el('span', { class: 'row-title', text: h.title || '未命名游戏' }),
-            el('span', { class: 'row-sub', text: '领取于 ' + fmtNice(h.time) + (h.promo_end ? ' · 当期限免至 ' + fmtNice(h.promo_end) : '') })
+            el('span', { class: 'row-sub', text: rowSub })
           ),
-          el('div', { class: 'row-end' },
-            el('span', { class: 'tag ' + (isNew ? 'is-ok' : 'is-muted') }, icon(isNew ? 'checkCircle' : 'check'), el('span', { text: h.status_text || (isNew ? '新领取' : '当时已在库') })))
+          el('div', { class: 'row-end' }, rowTag)
         );
       })));
-      box.appendChild(el('p', { class: 'form-hint', text: '仅统计由本应用领取或确认已在库的游戏（共 ' + rows.length + ' 条）。' }));
+      var foot = '本软件领取 / 确认 ' + (hc.local_total != null ? hc.local_total : 0) + ' 条';
+      if (hc.library_total) foot += '；另有 ' + hc.library_total + ' 条来自 Epic 账号库订单历史（含免费领取与购买）';
+      foot += '。';
+      if (hc.library && hc.library.truncated) foot += '账号库订单历史尚未读完，更早的记录可能未包含。';
+      box.appendChild(el('p', { class: 'form-hint', text: foot }));
     }
   }
 

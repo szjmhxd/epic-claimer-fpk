@@ -40,7 +40,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -83,6 +83,9 @@ SECURITY_CHECK_MARKERS = [
 CAPTCHA_MARKERS = [
     "h_captcha", "hcaptcha", "验证码", "人机验证", "captcha", "请完成验证", "verify to continue",
 ]
+# 可见 iframe 里的安全验证 / 人机验证：跨域 iframe 的文本读不到，只能从 src / title 判断
+SECURITY_FRAME_MARKERS = ["challenges.cloudflare.com", "cf-challenge", "turnstile"]
+CAPTCHA_FRAME_MARKERS = ["hcaptcha", "recaptcha", "funcaptcha", "arkoselabs", "captcha"]
 SUCCESS_MARKERS = [
     "感谢您的购买", "感谢您的订单", "订单已确认", "订单已提交", "订单已完成", "购买成功", "购买完成",
     "领取成功", "已添加至您的库", "已添加到您的库", "已添加至库",
@@ -510,9 +513,33 @@ JS_SNAPSHOT = r"""
       if(st) shadows.push(st);
     }
   }
+  // 可见 iframe 的 src / title（hCaptcha、Cloudflare 验证等跨域 iframe 的文本读不到）
+  var iframes=[];
+  var seenFrames=[];
+  function collectFrames(root){
+    if(!root) return;
+    var list=root.querySelectorAll('*');
+    for(var j=0;j<list.length;j++){
+      var f=list[j];
+      if(f.tagName==='IFRAME' && seenFrames.indexOf(f)<0){
+        seenFrames.push(f);
+        var r=f.getBoundingClientRect();
+        var cs=getComputedStyle(f);
+        if(r.width>40 && r.height>40 && cs.display!=='none' && cs.visibility!=='hidden' && parseFloat(cs.opacity||'1')>0.05){
+          iframes.push({
+            src:String(f.getAttribute('src')||'').slice(0,300),
+            title:String(f.getAttribute('title')||f.getAttribute('aria-label')||'').slice(0,120),
+            w:Math.round(r.width), h:Math.round(r.height)
+          });
+        }
+      }
+      if(f.shadowRoot) collectFrames(f.shadowRoot);
+    }
+  }
+  collectFrames(document);
   if(shadows.length){ text=(text+'\n'+shadows.join('\n')).slice(0,8000); }
   else { text=text.slice(0,8000); }
-  return JSON.stringify({href:location.href,title:document.title||'',readyState:document.readyState,text:text});
+  return JSON.stringify({href:location.href,title:document.title||'',readyState:document.readyState,text:text,iframes:iframes.slice(0,12)});
 })()
 """
 
@@ -890,14 +917,23 @@ def page_flags(snap):
     href = (snap or {}).get("href") or ""
     low = text.lower()
     href_low = href.lower()
+    frame_parts = []
+    for f in (snap or {}).get("iframes") or []:
+        if isinstance(f, dict):
+            frame_parts.append(str(f.get("src") or "") + " " + str(f.get("title") or ""))
+        elif isinstance(f, str):
+            frame_parts.append(f)
+    frame_low = " ".join(frame_parts).lower()
     return {
         "href": href,
         "text": text,
         "not_logged_in": any(m in href_low for m in LOGIN_MARKERS),
-        "security_check": any(m in low or m in href_low for m in SECURITY_CHECK_MARKERS),
+        "security_check": any(m in low or m in href_low for m in SECURITY_CHECK_MARKERS)
+                          or any(m in frame_low for m in SECURITY_FRAME_MARKERS),
         "already_owned": any(m in low for m in ALREADY_OWNED_MARKERS),
         "unavailable": any(m in low for m in UNAVAILABLE_MARKERS),
-        "captcha": any(m in low for m in CAPTCHA_MARKERS),
+        "captcha": any(m in low for m in CAPTCHA_MARKERS) or any(m in frame_low for m in CAPTCHA_FRAME_MARKERS),
+        "captcha_frame": any(m in frame_low for m in CAPTCHA_FRAME_MARKERS),
         "success": any(m in low for m in SUCCESS_MARKERS) or any(m in href_low for m in SUCCESS_URL_MARKERS),
     }
 
@@ -943,7 +979,9 @@ LOGIN_HINTS = {
     "unknown": "无法确认 Epic 登录态（账号页打开超时或改版）。请先在「Chrome 浏览器」里打开 https://www.epicgames.com/account/personal 看是否正常，再点「重新检测登录状态」。",
 }
 LIBRARY_FILE_NAME = "library.json"
-LIBRARY_MAX_PAGES = 30
+# 订单历史接口分页读取上限（每页约 10 单）；账号较老时 30 页远远不够，导致更早的领取记录查不到
+LIBRARY_MAX_PAGES = 300
+LIBRARY_SYNC_BUDGET_MS = 120000  # 单次同步最多在浏览器内读取 120 秒，避免卡住页面探测
 LIBRARY_LOCK = threading.RLock()
 
 
@@ -979,6 +1017,8 @@ def empty_library():
         "source": "epic_account_orders",
         "pages": 0,
         "count": 0,
+        "truncated": False,
+        "next_page_token": "",
         "offers": {},
         "namespaces": {},
         "last_error": "",
@@ -1014,7 +1054,7 @@ def save_library(cfg, data):
             pass
 
 
-def build_library_from_items(items, pages=0, now_ts=None, login_state="logged_in"):
+def build_library_from_items(items, pages=0, now_ts=None, login_state="logged_in", truncated=False, next_page_token=""):
     now_ts = now_ts or time.time()
     offers, namespaces, identities = {}, {}, set()
     for it in items or []:
@@ -1038,6 +1078,8 @@ def build_library_from_items(items, pages=0, now_ts=None, login_state="logged_in
         "source": "epic_account_orders",
         "pages": int(pages or 0),
         "count": len(identities),
+        "truncated": bool(truncated),
+        "next_page_token": truncate(str(next_page_token or ""), 512),
         "offers": offers,
         "namespaces": namespaces,
         "last_error": "",
@@ -1046,8 +1088,9 @@ def build_library_from_items(items, pages=0, now_ts=None, login_state="logged_in
     return data
 
 
-def save_library_snapshot(cfg, items, pages=0, now_ts=None, login_state="logged_in"):
-    data = build_library_from_items(items, pages=pages, now_ts=now_ts, login_state=login_state)
+def save_library_snapshot(cfg, items, pages=0, now_ts=None, login_state="logged_in", truncated=False, next_page_token=""):
+    data = build_library_from_items(items, pages=pages, now_ts=now_ts, login_state=login_state,
+                                    truncated=truncated, next_page_token=next_page_token)
     with LIBRARY_LOCK:
         save_library(cfg, data)
     return data
@@ -1127,7 +1170,9 @@ def _order_history_js(url):
 (async () => {
   const baseUrl = __ORDER_URL__;
   const maxPages = __MAX_PAGES__;
-  const out = { ok: false, items: [], pages: 0, error: '', login_required: false, status: 0 };
+  const budgetMs = __BUDGET_MS__;
+  const startedAt = Date.now();
+  const out = { ok: false, items: [], pages: 0, error: '', login_required: false, status: 0, truncated: false, next_page_token: '' };
   const seen = {};
   let next = '';
   for (let page = 0; page < maxPages; page++) {
@@ -1176,20 +1221,27 @@ def _order_history_js(url):
     }
     next = String((body && body.nextPageToken) || (data && data.nextPageToken) || '');
     if (!next) { out.ok = true; break; }
-    if (out.pages >= maxPages) { out.ok = true; break; }
+    if (out.pages >= maxPages || (Date.now() - startedAt) >= budgetMs) {
+      out.ok = true;
+      out.truncated = true;
+      out.next_page_token = next.slice(0, 512);
+      break;
+    }
   }
   if (!out.ok && !out.error) out.error = '读取 Epic 订单历史失败';
   return JSON.stringify(out);
 })()
 """
-    return js.replace("__ORDER_URL__", json.dumps(url, ensure_ascii=False)).replace("__MAX_PAGES__", str(LIBRARY_MAX_PAGES))
+    return (js.replace("__ORDER_URL__", json.dumps(url, ensure_ascii=False))
+            .replace("__MAX_PAGES__", str(LIBRARY_MAX_PAGES))
+            .replace("__BUDGET_MS__", str(LIBRARY_SYNC_BUDGET_MS)))
 
 
 def fetch_library_orders(page, cfg, log):
     """在当前已登录的 Epic 账号页里读取订单历史，只返回精简的 offerId / namespace / 标题。"""
     timeout = max(20, cfg.int("PAGE_TIMEOUT", 45))
     try:
-        raw = page.eval_js(_order_history_js(EPIC_ORDER_HISTORY_URL), timeout=timeout, await_promise=True)
+        raw = page.eval_js(_order_history_js(EPIC_ORDER_HISTORY_URL), timeout=max(timeout, 150), await_promise=True)
         if isinstance(raw, str):
             data = json.loads(raw or "{}")
         elif isinstance(raw, dict):
@@ -1205,12 +1257,16 @@ def fetch_library_orders(page, cfg, log):
             "status": int(data.get("status") or 0),
             "error": str(data.get("error") or ""),
             "login_required": bool(data.get("login_required")),
+            "truncated": bool(data.get("truncated")),
+            "next_page_token": str(data.get("next_page_token") or ""),
         }
         if not out["ok"] and not out["error"]:
             out["error"] = "读取 Epic 订单历史失败"
     except Exception as exc:  # noqa: BLE001
-        out = {"ok": False, "items": [], "pages": 0, "status": 0, "error": f"读取 Epic 订单历史失败：{exc}", "login_required": False}
+        out = {"ok": False, "items": [], "pages": 0, "status": 0, "error": f"读取 Epic 订单历史失败：{exc}", "login_required": False,
+               "truncated": False, "next_page_token": ""}
     log(f"Epic 账号库订单历史读取{'成功' if out['ok'] else '失败'}：{len(out['items'])} 条 / {out['pages']} 页"
+        + ("（达到分页或时间上限，可能仍有更早的订单未读完）" if out.get("truncated") else "")
         + ("" if out["ok"] else f"（{out['error']}）"), "INFO" if out["ok"] else "WARN")
     return out
 
@@ -1467,7 +1523,7 @@ def _wait_for_button(page, cfg, log, journal=None):
     disabled_logged = False
     while True:
         flags = page_flags(snap)
-        if flags["not_logged_in"] or flags["security_check"] or flags["already_owned"] or flags["unavailable"]:
+        if flags["not_logged_in"] or flags["security_check"] or flags["already_owned"] or flags["unavailable"] or flags.get("captcha_frame"):
             return None, snap, flags
         if not checked:
             cb = page.find_unchecked_checkbox()
@@ -1537,8 +1593,8 @@ def _wait_for_order_result(page, cfg, log, btn, journal=None):
             return "failed", "Epic 订单页报错", err, snap
         if flags["not_logged_in"]:
             return "failed", "登录态失效（被跳转到登录页）", "", snap
-        if flags["security_check"]:
-            return "failed", "下单后遇到安全验证 / 人机校验", "请在 Chrome 浏览器里打开 Epic 免费游戏页手动完成一次领取", snap
+        if flags["security_check"] or flags.get("captcha_frame"):
+            return "failed", "下单后遇到安全验证 / 人机校验", "页面弹出 hCaptcha 等人机验证（已保存失败截图），请在飞牛「Chrome 浏览器」窗口里手动完成一次领取；本次不再重复点击", snap
         if flags["captcha"]:
             return "failed", "下单后出现验证码", "请在 Chrome 浏览器里手动完成这次领取（或稍后自动重试）", snap
         if flags["already_owned"]:
@@ -1582,10 +1638,10 @@ def claim_one(page, game, cfg, log, dry_run=False, debug_dir=None, journal=None)
             journal.step("result", "结果：failed — 未登录 Epic 账号", page=page, screenshot=True, snap=snap, level="error", detail="结算页跳转到登录页；请先在 Chrome 浏览器登录 epicgames.com")
         res = make_result(game, "failed", "未登录 Epic 账号", "结算页跳转到登录页；请先在 Chrome 浏览器登录 epicgames.com", snap.get("text"))
         return _attach_debug(res, _dump_debug(debug_dir, game, snap, suffix="-login", page=page, log=log))
-    if flags.get("security_check"):
+    if flags.get("security_check") or flags.get("captcha"):
         if journal:
-            journal.step("result", "结果：failed — 被安全验证拦截", page=page, screenshot=True, snap=snap, level="error", detail="请在 Chrome 浏览器里打开 store.epicgames.com 看是否出现人机验证")
-        res = make_result(game, "failed", "被安全验证拦截", "请在 Chrome 浏览器里打开 store.epicgames.com 看是否出现人机验证", snap.get("text"))
+            journal.step("result", "结果：failed — 被安全验证拦截（人机验证）", page=page, screenshot=True, snap=snap, level="error", detail="请在飞牛「Chrome 浏览器」里打开 store.epicgames.com 看是否出现 hCaptcha 人机验证并手动完成")
+        res = make_result(game, "failed", "被安全验证拦截", "页面出现 hCaptcha 等人机验证，请在 Chrome 浏览器里手动完成一次领取", snap.get("text"))
         return _attach_debug(res, _dump_debug(debug_dir, game, snap, suffix="-security", page=page, log=log))
     if flags.get("already_owned"):
         if journal:
@@ -2632,7 +2688,8 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
             raw = fetch_library_orders(page, cfg, log)
             if raw.get("ok"):
                 library = save_library_snapshot(
-                    cfg, raw.get("items") or [], pages=raw.get("pages") or 0, login_state=login_state
+                    cfg, raw.get("items") or [], pages=raw.get("pages") or 0, login_state=login_state,
+                    truncated=bool(raw.get("truncated")), next_page_token=raw.get("next_page_token") or "",
                 )
                 marked_now = apply_library_to_state(state, library, current, now)
                 if marked_now:
@@ -2647,6 +2704,8 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
                     f"Epic 账号库已同步：订单历史 {raw.get('pages') or 0} 页 / {len(raw.get('items') or [])} 条，"
                     f"共 {library.get('count') or 0} 个条目；当前免费命中 {len(marked_now)} 个已在库"
                 )
+                if library.get("truncated"):
+                    sync_msg += "（达到分页或时间上限，可能仍有更早的订单未读完）"
                 log(sync_msg)
                 if journal:
                     journal.step("library_sync", sync_msg)

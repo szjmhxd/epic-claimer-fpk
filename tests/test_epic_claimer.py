@@ -229,6 +229,22 @@ class PageFlagsTests(unittest.TestCase):
         f = epic.page_flags(self.snap(text="请完成验证码以继续"))
         self.assertTrue(f["captcha"])
 
+    def test_captcha_in_cross_origin_iframe(self):
+        # 真实页面里 hCaptcha 文本藏在跨域 iframe 内，body.innerText 看不到，只能从可见 iframe 的 src/title 识别
+        snap = self.snap(text="结账 Monument Valley 3 ¥0.00 这是免费内容。添加到库即可开始体验。 添加到库")
+        snap["iframes"] = [{"src": "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html#frame=challenge&id=xyz",
+                            "title": "Widget containing checkbox for hCaptcha security challenge", "w": 520, "h": 560}]
+        f = epic.page_flags(snap)
+        self.assertTrue(f["captcha"])
+        self.assertTrue(f["captcha_frame"])
+        self.assertFalse(f["success"])
+
+    def test_cloudflare_turnstile_in_iframe(self):
+        snap = self.snap(text="结账")
+        snap["iframes"] = [{"src": "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile", "title": "", "w": 300, "h": 80}]
+        f = epic.page_flags(snap)
+        self.assertTrue(f["security_check"])
+
 
 class MiscTests(unittest.TestCase):
     def test_purchase_url(self):

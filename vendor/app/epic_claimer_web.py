@@ -326,6 +326,7 @@ class WebContext:
             "cache_hours": ttl,
             "count": int(lib.get("count") or 0),
             "pages": int(lib.get("pages") or 0),
+            "truncated": bool(lib.get("truncated")),
             "source": lib.get("source") or "",
             "last_error": lib.get("last_error") or "",
             "last_attempt_at": lib.get("last_attempt_at") or "",
@@ -348,6 +349,7 @@ class WebContext:
                         lib = self.epic.save_library_snapshot(
                             self.cfg, raw.get("items") or [], pages=raw.get("pages") or 0,
                             login_state=login.get("state") or "logged_in",
+                            truncated=bool(raw.get("truncated")), next_page_token=raw.get("next_page_token") or "",
                         )
                         last = state.data.get("last_offers") or {}
                         marked = self.epic.apply_library_to_state(state, lib, last.get("current") or [], now)
@@ -355,6 +357,7 @@ class WebContext:
                         self.log(
                             f"Web 账号库同步完成：订单历史 {raw.get('pages') or 0} 页 / {len(raw.get('items') or [])} 条，"
                             f"共 {lib.get('count') or 0} 个条目，当前免费命中 {len(marked)} 个已在库"
+                            + ("（达到分页或时间上限，可能仍有更早的订单未读完）" if lib.get("truncated") else "")
                         )
                     else:
                         library_error = raw.get("error") or "读取 Epic 账号库失败"
@@ -467,11 +470,17 @@ class WebContext:
             if it.get("offer_id") and not seen.get(it["offer_id"]):
                 seen[it["offer_id"]] = it
         items = []
+        local_ids = set()
+        local_total = 0
         for h in reversed(state.data.get("history") or []):
             info = seen.get(h.get("offer_id") or "") or {}
             st = h.get("status") or "claimed"
+            oid = h.get("offer_id") or ""
+            if oid:
+                local_ids.add(oid)
+            local_total += 1
             items.append({
-                "offer_id": h.get("offer_id"),
+                "offer_id": oid,
                 "title": h.get("title") or info.get("title") or "",
                 "image": info.get("image") or "",
                 "slug": info.get("slug") or "",
@@ -480,11 +489,43 @@ class WebContext:
                 "status_text": "新领取" if st == "claimed" else "当时已在库",
                 "time": h.get("time") or "",
                 "promo_end": h.get("promo_end") or "",
+                "source": "app",
                 "in_library": self.epic.library_has(library, {
                     "offer_id": h.get("offer_id"), "namespace": info.get("namespace") or "",
                 }),
             })
-        return {"ok": True, "total": len(items), "items": items}
+        # 账号库（Epic 订单历史）里已有、但本软件本地领取记录没有的游戏也列出来：
+        # 以前这里只看 state.history，用户会误以为「账号已同步但历史领取没查到」。
+        lib_items = []
+        for oid, meta in (library.get("offers") or {}).items():
+            if not isinstance(meta, dict) or oid in local_ids:
+                continue
+            info = seen.get(oid) or {}
+            title = meta.get("title") or info.get("title") or "未命名游戏"
+            image = info.get("image") or ""
+            slug = info.get("slug") or ""
+            lib_items.append({
+                "offer_id": oid,
+                "title": title,
+                "image": image,
+                "slug": slug,
+                "store_url": store_url(slug),
+                "status": "in_library",
+                "status_text": "账号库已拥有",
+                "time": "",
+                "promo_end": "",
+                "source": "library",
+                "in_library": True,
+            })
+        items.extend(lib_items)
+        return {
+            "ok": True,
+            "total": len(items),
+            "local_total": local_total,
+            "library_total": len(lib_items),
+            "library": self.library_view(state, library),
+            "items": items,
+        }
 
     def api_notifications(self):
         state = self.load_state()

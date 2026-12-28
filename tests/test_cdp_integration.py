@@ -62,8 +62,9 @@ class MockSite:
 
     def __init__(self):
         self.login_ok = True
-        self.mode = "happy"          # happy / no_button
+        self.mode = "happy"          # happy / no_button / captcha
         self.orders = []
+        self.order_pages = {}
         self.purchase_hits = 0
         self.webhook_payloads = []
         # 固定免费窗口（服务启动时刻 ±），保证同一场活动多次请求的 endDate 一致
@@ -111,7 +112,14 @@ class MockSite:
                 if u.path == "/id/login":
                     return self._send(200, "<html><body><h1>登录 Epic Games</h1><form>请登录您的账号</form></body></html>")
                 if u.path == "/account/v2/payment/ajaxGetOrderHistory":
+                    qs = parse_qs(u.query)
+                    tok = (qs.get("nextPageToken") or [""])[0]
+                    if site.order_pages:
+                        pg = site.order_pages.get(tok) or {}
+                        return self._send(200, json.dumps({"orders": pg.get("orders", []), "nextPageToken": pg.get("nextPageToken", "")}), "application/json")
                     return self._send(200, json.dumps({"orders": site.orders, "nextPageToken": ""}), "application/json")
+                if u.path == "/captcha-frame":
+                    return self._send(200, "<html><body>hCaptcha challenge</body></html>")
                 if u.path == "/purchase":
                     site.purchase_hits += 1
                     qs = parse_qs(u.query)
@@ -130,6 +138,19 @@ class MockSite:
                             "agree.addEventListener('change',function(){order.disabled=!agree.checked;});"
                             "order.addEventListener('click',function(){setTimeout(function(){document.body.innerHTML='<h1>感谢您的购买！订单已确认</h1>';},300);});"
                             "</script></body></html>"
+                        ))
+                    if site.mode == "captcha":
+                        return self._send(200, (
+                            "<html><body><h1>模拟结算页</h1>"
+                            "<p>这是免费内容。添加到库即可开始体验。</p>"
+                            "<button id='order' data-testid='purchase-cta-button'>添加到库</button>"
+                            "<script>document.getElementById('order').addEventListener('click', function(){"
+                            "var f=document.createElement('iframe');"
+                            "f.title='Widget containing checkbox for hCaptcha security challenge';"
+                            "f.src='/captcha-frame';"
+                            "f.style='position:fixed;left:100px;top:50px;width:520px;height:560px;border:0;';"
+                            "document.body.appendChild(f);"
+                            "});</script></body></html>"
                         ))
                     if site.mode == "shadow_button":
                         return self._send(200, (
@@ -247,6 +268,7 @@ class CdpIntegrationTests(unittest.TestCase):
         self.site.login_ok = True
         self.site.mode = "happy"
         self.site.orders = []
+        self.site.order_pages = {}
         self.site.purchase_hits = 0
         self.site.webhook_payloads.clear()
         self.tmp = tempfile.mkdtemp(prefix="epic-claimer-it-")
@@ -384,6 +406,39 @@ class CdpIntegrationTests(unittest.TestCase):
         rc2, st2 = self._run()
         self.assertEqual(rc2, 0)
         self.assertEqual(st2.data["last_run"]["status"], "all_done")
+
+    def test_10_order_history_reads_multiple_pages(self):
+        # 订单历史第一页没有当前免费游戏，第二页才有 → 必须翻页才能核对到「已在库」
+        self.site.order_pages = {
+            "": {"orders": [{"orderId": "o1", "items": [{"offerId": "old-1", "namespace": "ns-old-1", "description": "Old Game"}]}],
+                 "nextPageToken": "page-2"},
+            "page-2": {"orders": [{"orderId": "o2", "items": [{"offerId": "offer-mock-1", "namespace": "ns-mock-1", "description": "Mock Free Game"}]}],
+                       "nextPageToken": ""},
+        }
+        rc, st = self._run()
+        entry = st.data["offers"]["offer-mock-1"]
+        self.assertEqual(rc, 0, entry)
+        self.assertEqual(entry["status"], "already_owned", entry)
+        self.assertEqual(self.site.purchase_hits, 0)
+        lib = epic.load_library(self.cfg)
+        self.assertEqual(lib["pages"], 2)
+        self.assertIn("old-1", lib["offers"])
+        self.assertIn("offer-mock-1", lib["offers"])
+        self.assertFalse(lib.get("truncated"))
+
+    def test_11_hcaptcha_iframe_detected_as_security_check(self):
+        # 点击下单后弹出 hCaptcha 跨域 iframe：应立刻识别为安全验证并停止重复点击，而不是等 75 秒报超时
+        self.site.mode = "captcha"
+        started = time.time()
+        rc, st = self._run()
+        elapsed = time.time() - started
+        entry = st.data["offers"]["offer-mock-1"]
+        self.assertEqual(rc, 1, entry)
+        self.assertEqual(entry["status"], "failed")
+        self.assertIn("安全验证", entry["reason"], entry)
+        self.assertIn("hCaptcha", entry["detail"])
+        self.assertLess(elapsed, 35, f"识别到人机验证后应立即结束，不应等 CLAIM_TIMEOUT（实际 {elapsed:.1f}s）")
+        self.assertEqual(self.site.purchase_hits, 1)
 
     def test_6_import_cookies_injects_into_chrome(self):
         # 真实 Chrome：import_cookies 把导出的 Epic Cookie 写入浏览器 Cookie 存储（verify=False 不访问外网）

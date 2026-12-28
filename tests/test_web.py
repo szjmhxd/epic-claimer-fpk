@@ -935,6 +935,67 @@ class LibraryWebTests(unittest.TestCase):
             finally:
                 servers.shutdown_all()
 
+    def test_library_truncated_flag_and_order_history_budget(self):
+        # 分页上限从 30 提到 300，并带时间预算 / truncated 标记，避免老账号更早订单查不到却显示「已同步」
+        self.assertGreaterEqual(epic.LIBRARY_MAX_PAGES, 300)
+        js = epic._order_history_js("https://accounts.epicgames.com/account/v2/payment/ajaxGetOrderHistory")
+        self.assertIn(str(epic.LIBRARY_MAX_PAGES), js)
+        self.assertIn(str(epic.LIBRARY_SYNC_BUDGET_MS), js)
+        self.assertIn("truncated", js)
+        self.assertIn("next_page_token", js)
+        lib = epic.build_library_from_items(
+            [{"offer_id": "o1", "namespace": "n1", "title": "G1"}], pages=epic.LIBRARY_MAX_PAGES,
+            truncated=True, next_page_token="tok-next",
+        )
+        self.assertTrue(lib["truncated"])
+        self.assertEqual(lib["next_page_token"], "tok-next")
+        epic.save_library_snapshot(self.cfg, [{"offer_id": "o1", "namespace": "n1", "title": "G1"}],
+                                   pages=epic.LIBRARY_MAX_PAGES, truncated=True, next_page_token="tok-next")
+        view = self.ctx.library_view()
+        self.assertTrue(view["truncated"])
+        self.assertEqual(view["pages"], epic.LIBRARY_MAX_PAGES)
+
+    def test_fetch_library_orders_parses_truncated(self):
+        class FakePage:
+            def eval_js(self, expr, timeout=20, await_promise=False):
+                self.timeout = timeout
+                return json.dumps({"ok": True, "items": [{"offer_id": "o1", "namespace": "n1", "title": "G1"}],
+                                   "pages": 300, "status": 200, "error": "", "login_required": False,
+                                   "truncated": True, "next_page_token": "tok"})
+
+        page = FakePage()
+        res = epic.fetch_library_orders(page, self.cfg, self.log)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["truncated"])
+        self.assertEqual(res["next_page_token"], "tok")
+        self.assertGreaterEqual(page.timeout, 150)
+
+    def test_history_claimed_merges_account_library_items(self):
+        epic.save_library_snapshot(self.cfg, [
+            {"offer_id": "paid-or-old-1", "namespace": "ns-paid-1", "title": "Old Account Game"},
+            {"offer_id": "offer-current-1", "namespace": "ns-1", "title": "Current Free Game"},
+        ], pages=2)
+        # 本地 history 为空时，领取记录也应列出账号库里的游戏（不再只显示本软件领取记录）
+        res = self.ctx.api_history_claimed()
+        self.assertEqual(res["total"], 2)
+        self.assertEqual(res["local_total"], 0)
+        self.assertEqual(res["library_total"], 2)
+        self.assertTrue(all(r["source"] == "library" for r in res["items"]))
+        self.assertTrue(all(r["status"] == "in_library" for r in res["items"]))
+        self.assertTrue(res["library"]["has_data"])
+        # 本地已有记录的同 offer 不重复列出，本地条目排前面且保留来源标记
+        state = epic.State.load(self.state_path)
+        cur = next(g for g in self.games["current"] if g["offer_id"] == "offer-current-1")
+        state.record(cur, epic.make_result(cur, "claimed", "领取成功"), self.now)
+        state.save()
+        res2 = self.ctx.api_history_claimed()
+        self.assertEqual(res2["local_total"], 1)
+        self.assertEqual(res2["library_total"], 1)
+        self.assertEqual(res2["total"], 2)
+        self.assertEqual(res2["items"][0]["offer_id"], "offer-current-1")
+        self.assertEqual(res2["items"][0]["source"], "app")
+        self.assertEqual(res2["items"][1]["offer_id"], "paid-or-old-1")
+
 
 if __name__ == "__main__":
     unittest.main()
