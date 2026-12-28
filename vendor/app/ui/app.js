@@ -121,6 +121,7 @@
       overview: null,
       historyFree: null,
       historyClaimed: null,
+      historyGiveaways: null,
       notifications: null,
       logs: null,
       debugFiles: null,
@@ -137,6 +138,11 @@
     libraryError: '',
     historySeg: 'free',
     historyQuery: '',
+    claimedQuery: '',
+    claimedFilter: 'all',
+    giveawayQuery: '',
+    giveawayFilter: 'all',
+    giveawaySort: 'date',
     settingsDirty: false,
     clock: { epoch: 0, at: 0 },
     runTimer: null,
@@ -279,6 +285,16 @@
     return d.getFullYear() === new Date().getFullYear() ? fmtShort(d) : fmtDateTime(iso);
   }
 
+  function fmtMoney(cents) {
+    var n = Number(cents);
+    if (!isFinite(n) || n <= 0) return '—';
+    try {
+      return '$' + (n / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    } catch (e) {
+      return '$' + (n / 100).toFixed(2);
+    }
+  }
+
   function fmtDur(sec) {
     sec = Math.max(0, Math.floor(sec));
     if (sec < 60) return '不到 1 分钟';
@@ -357,7 +373,7 @@
   // ----- 加载 -----
   function needEndpoints(tab) {
     if (tab === 'free') return ['overview'];
-    if (tab === 'history') return ['historyFree', 'historyClaimed'];
+    if (tab === 'history') return ['historyFree', 'historyClaimed', 'historyGiveaways'];
     if (tab === 'notify') return ['notifications', 'logs', 'debugFiles', 'journalRuns'];
     if (tab === 'settings') return ['settings', 'agentKeys'];
     return [];
@@ -367,6 +383,7 @@
     if (name === 'overview') return api('overview');
     if (name === 'historyFree') return api('history/free');
     if (name === 'historyClaimed') return api('history/claimed');
+    if (name === 'historyGiveaways') return api('history/giveaways');
     if (name === 'notifications') return api('notifications');
     if (name === 'logs') return api('logs?lines=120');
     if (name === 'debugFiles') return api('debug/files');
@@ -471,10 +488,11 @@
     var o = state.data.overview;
     if (tab === 'free' && o) sub = '每 15 秒自动刷新';
     else if (tab === 'history') {
-      var hf = state.data.historyFree, hc = state.data.historyClaimed;
+      var hf = state.data.historyFree, hc = state.data.historyClaimed, hg = state.data.historyGiveaways;
       var parts = [];
       if (hf) parts.push('免费记录 ' + hf.total + ' 条');
-      if (hc) parts.push('领取记录 ' + hc.total + ' 条');
+      if (hc) parts.push('在库中 ' + hc.total + ' 款');
+      if (hg) parts.push('Epic 送过 ' + hg.total + ' 款');
       sub = parts.join(' · ');
     } else if (tab === 'notify') sub = 'Webhook Hub 通知与运行日志';
     else if (tab === 'settings') sub = '修改后立即写入配置并生效';
@@ -680,9 +698,11 @@
       syncClock(o);
     }).catch(function () { /* 保留已有概览，下面按当前状态渲染 */ })];
     if (state.data.historyFree || state.tab === 'history') {
-      jobs.push(fetchEndpoint('historyFree').then(function (h) {
-        state.data.historyFree = h;
-      }).catch(function () {}));
+      ['historyFree', 'historyClaimed', 'historyGiveaways'].forEach(function (name) {
+        jobs.push(fetchEndpoint(name).then(function (h) {
+          state.data[name] = h;
+        }).catch(function () { /* 保留已加载的历史数据 */ }));
+      });
     }
     return Promise.all(jobs);
   }
@@ -930,10 +950,61 @@
   }
 
   // ----- 历史页 -----
+  function historyFilters(opts) {
+    var search = el('input', {
+      class: 'field', type: 'search', placeholder: opts.placeholder, 'aria-label': opts.ariaLabel,
+      value: opts.query, oninput: function (e) { opts.onQuery(e.target.value); }
+    });
+    var sel = el('select', {
+      class: 'field filter-select', 'aria-label': opts.selectAria,
+      onchange: function (e) { opts.onSelect(e.target.value); }
+    }, opts.options.map(function (o) {
+      return el('option', { value: o.value, text: o.label });
+    }));
+    sel.value = opts.value;
+    var children = [search, sel];
+    if (opts.sortOptions) {
+      var sel2 = el('select', {
+        class: 'field filter-select', 'aria-label': '排序方式',
+        onchange: function (e) { opts.onSort(e.target.value); }
+      }, opts.sortOptions.map(function (o) { return el('option', { value: o.value, text: o.label }); }));
+      sel2.value = opts.sortValue;
+      children.push(sel2);
+    }
+    return el('div', { class: 'history-filters' }, children);
+  }
+
+  function historyValueCard(hg) {
+    var st = (hg && hg.stats) || {};
+    var items = [
+      el('div', { class: 'value-main' },
+        el('span', { class: 'value-number', text: fmtMoney(st.owned_value_cents) }),
+        el('span', { class: 'value-caption', text: '已领取免费游戏估值' })
+      ),
+      el('div', { class: 'value-item' },
+        el('span', { class: 'value-item-num', text: (st.owned_count || 0) + ' / ' + (st.catalog_count || 0) }),
+        el('span', { class: 'value-item-label', text: 'Epic 送过的 PC 游戏 · 已领取 / 全部' })
+      ),
+      el('div', { class: 'value-item' },
+        el('span', { class: 'value-item-num', text: fmtMoney(st.catalog_value_cents) }),
+        el('span', { class: 'value-item-label', text: '历史赠送总价值（' + (st.priced_count || 0) + ' 款有原价）' })
+      )
+    ];
+    var card = el('section', { class: 'card value-card', 'aria-label': '游戏库价值统计' },
+      el('p', { class: 't-footnote t-secondary', text: '游戏库价值（Epic 美区原价）' }),
+      el('div', { class: 'value-grid' }, items)
+    );
+    if (st.library_count) {
+      card.appendChild(el('p', { class: 'value-note t-caption-1 t-secondary',
+        text: '按账号库 ' + st.library_count + ' 条游戏记录与 Epic 赠送历史匹配；未收录原价的游戏不计入估值，金额按美区原价参考。清单更新于 ' + (hg.updated_at || '—') }));
+    }
+    return card;
+  }
+
   function renderHistory() {
     var view = $('#view');
-    var hf = state.data.historyFree, hc = state.data.historyClaimed;
-    if (!hf && !hc) { renderView(); return; }
+    var hf = state.data.historyFree, hc = state.data.historyClaimed, hg = state.data.historyGiveaways;
+    if (!hf && !hc && !hg) { renderView(); return; }
     var out = [];
 
     if (state.loginProbing || state.librarySyncing) {
@@ -956,23 +1027,55 @@
       }
     }
 
-    var seg = el('div', { class: 'segmented', role: 'group', 'aria-label': '历史类型' },
+    if (hg && hg.total) out.push(historyValueCard(hg));
+
+    var seg = el('div', { class: 'segmented segmented--three', role: 'group', 'aria-label': '历史类型' },
       el('button', { type: 'button', 'aria-pressed': state.historySeg === 'free' ? 'true' : 'false', onclick: function () { state.historySeg = 'free'; renderHistory(); } }, '免费记录 (' + (hf ? hf.total : 0) + ')'),
-      el('button', { type: 'button', 'aria-pressed': state.historySeg === 'claimed' ? 'true' : 'false', onclick: function () { state.historySeg = 'claimed'; renderHistory(); } }, '领取记录 (' + (hc ? hc.total : 0) + ')')
+      el('button', { type: 'button', 'aria-pressed': state.historySeg === 'claimed' ? 'true' : 'false', onclick: function () { state.historySeg = 'claimed'; renderHistory(); } }, '在库中 (' + (hc ? hc.total : 0) + ')'),
+      el('button', { type: 'button', 'aria-pressed': state.historySeg === 'giveaways' ? 'true' : 'false', onclick: function () { state.historySeg = 'giveaways'; renderHistory(); } }, 'Epic 送过 (' + (hg ? hg.total : 0) + ')')
     );
     out.push(seg);
 
     if (state.historySeg === 'free') {
-      var search = el('input', {
-        class: 'field', type: 'search', placeholder: '筛选游戏名称', 'aria-label': '筛选历史免费游戏',
-        value: state.historyQuery,
-        oninput: function (e) { state.historyQuery = e.target.value; renderHistoryList(); }
-      });
-      out.push(el('div', { style: { marginBottom: 'var(--space-4)' } }, search));
-      out.push(el('div', { id: 'history-list' }));
+      out.push(historyFilters({
+        placeholder: '筛选游戏名称', ariaLabel: '筛选历史免费游戏', query: state.historyQuery,
+        onQuery: function (v) { state.historyQuery = v; renderHistoryList(); },
+        selectAria: '免费记录筛选', value: 'all', options: [{ value: 'all', label: '全部状态' }],
+        onSelect: function () {}
+      }));
+    } else if (state.historySeg === 'claimed') {
+      out.push(historyFilters({
+        placeholder: '筛选在库游戏名称', ariaLabel: '筛选在库游戏', query: state.claimedQuery,
+        onQuery: function (v) { state.claimedQuery = v; renderHistoryList(); },
+        selectAria: '在库记录筛选', value: state.claimedFilter,
+        options: [
+          { value: 'all', label: '全部来源' },
+          { value: 'app', label: '本软件领取' },
+          { value: 'library', label: 'Epic 账号库' }
+        ],
+        onSelect: function (v) { state.claimedFilter = v; renderHistoryList(); }
+      }));
     } else {
-      out.push(el('div', { id: 'history-list' }));
+      out.push(historyFilters({
+        placeholder: '筛选 Epic 送过的游戏', ariaLabel: '筛选 Epic 历史赠送游戏', query: state.giveawayQuery,
+        onQuery: function (v) { state.giveawayQuery = v; renderHistoryList(); },
+        selectAria: '赠送记录领取状态筛选', value: state.giveawayFilter,
+        options: [
+          { value: 'all', label: '全部领取状态' },
+          { value: 'owned', label: '已领取' },
+          { value: 'unowned', label: '未领取' }
+        ],
+        onSelect: function (v) { state.giveawayFilter = v; renderHistoryList(); },
+        sortOptions: [
+          { value: 'date', label: '按赠送日期' },
+          { value: 'price', label: '按原价从高到低' },
+          { value: 'title', label: '按名称' }
+        ],
+        sortValue: state.giveawaySort,
+        onSort: function (v) { state.giveawaySort = v; renderHistoryList(); }
+      }));
     }
+    out.push(el('div', { id: 'history-list' }));
     setChildren(view, out);
     renderHistoryList();
   }
@@ -1002,42 +1105,120 @@
       if (hf.total > items.length) {
         box.appendChild(el('p', { class: 'form-hint', text: '按结束时间倒序显示最近 ' + items.length + ' 条（共 ' + hf.total + ' 条）' }));
       }
-    } else {
+    } else if (state.historySeg === 'claimed') {
       var hc = state.data.historyClaimed;
-      var rows = (hc && hc.items) || [];
+      var allRows = (hc && hc.items) || [];
+      var cq = state.claimedQuery.trim().toLowerCase();
+      var rows = allRows.filter(function (h) {
+        if (cq && (h.title || '').toLowerCase().indexOf(cq) < 0) return false;
+        if (state.claimedFilter === 'app' && h.source === 'library') return false;
+        if (state.claimedFilter === 'library' && h.source === 'library') {
+          return true;
+        }
+        if (state.claimedFilter === 'library') return false;
+        return true;
+      });
+      if (!allRows.length) {
+        box.appendChild(el('div', { class: 'empty' }, icon('gift'),
+          el('span', { class: 'empty-title', text: '还没有在库记录' }),
+          el('span', { class: 't-footnote', text: '成功领取、确认已在库或 Epic 账号库里的游戏会显示在这里；先在「免费」页刷新账号库。' })));
+        return;
+      }
       if (!rows.length) {
         box.appendChild(el('div', { class: 'empty' }, icon('gift'),
-          el('span', { class: 'empty-title', text: '还没有领取记录' }),
-          el('span', { class: 't-footnote', text: '成功领取、确认已在库或 Epic 账号库里的游戏会显示在这里；先在「免费」页刷新账号库。' })));
+          el('span', { class: 'empty-title', text: '没有匹配的游戏' }),
+          el('span', { class: 't-footnote', text: '换个关键词或筛选条件试试' })));
         return;
       }
       var libSynced = (hc && hc.library && hc.library.synced_at) || '';
       box.appendChild(el('div', { class: 'list' }, rows.map(function (h) {
         var isNew = h.status === 'claimed';
         var isAccountLib = h.source === 'library' || h.status === 'in_library';
-        var rowSub;
-        if (isAccountLib) {
-          rowSub = '来自 Epic 账号库（订单历史）' + (libSynced ? ' · 同步于 ' + fmtDateTime(libSynced) : '');
-        } else {
-          rowSub = '领取于 ' + fmtNice(h.time) + (h.promo_end ? ' · 当期限免至 ' + fmtNice(h.promo_end) : '');
+        var subParts = [];
+        if (h.acquired_at) {
+          subParts.push((isAccountLib ? '入库于 ' : (isNew ? '领取于 ' : '记录于 ')) + fmtNice(h.acquired_at));
+        } else if (isAccountLib) {
+          subParts.push('入库时间未知');
         }
+        if (isAccountLib) subParts.push('来自 Epic 账号库（订单历史）');
+        if (h.promo_end) subParts.push('当期限免至 ' + fmtNice(h.promo_end));
+        if (isAccountLib && libSynced && !h.acquired_at) subParts.push('同步于 ' + fmtDateTime(libSynced));
         var rowTag = isAccountLib
           ? el('span', { class: 'tag is-muted' }, icon('check'), el('span', { text: h.status_text || '账号库已拥有' }))
           : el('span', { class: 'tag ' + (isNew ? 'is-ok' : 'is-muted') }, icon(isNew ? 'checkCircle' : 'check'), el('span', { text: h.status_text || (isNew ? '新领取' : '当时已在库') }));
+        var priceNode = h.price ? el('span', { class: 'row-price', text: fmtMoney(h.price) }) : null;
         return el('div', { class: 'list-row' },
           thumb(h),
           el('div', { class: 'row-main' },
             el('span', { class: 'row-title', text: h.title || '未命名游戏' }),
-            el('span', { class: 'row-sub', text: rowSub })
+            el('span', { class: 'row-sub', text: subParts.join(' · ') })
           ),
-          el('div', { class: 'row-end' }, rowTag)
+          el('div', { class: 'row-end' }, rowTag, priceNode)
         );
       })));
-      var foot = '本软件领取 / 确认 ' + (hc.local_total != null ? hc.local_total : 0) + ' 条';
-      if (hc.library_total) foot += '；另有 ' + hc.library_total + ' 条来自 Epic 账号库订单历史（含免费领取与购买）';
+      var foot = '按实际入库时间倒序（旧记录无入库时间时排在最后）。本软件领取 / 确认 ' + (hc.local_total != null ? hc.local_total : 0) + ' 条';
+      if (hc.library_total) foot += '；另有 ' + hc.library_total + ' 款来自 Epic 账号库订单历史（含免费领取与购买';
+      if (hc.library_order_count && hc.library_order_count !== hc.library_total) foot += '，共 ' + hc.library_order_count + ' 条订单、同款已合并';
+      if (hc.library_total) foot += '）';
       foot += '。';
+      if (cq || state.claimedFilter !== 'all') foot += '当前筛选显示 ' + rows.length + ' / ' + allRows.length + ' 条。';
       if (hc.library && hc.library.truncated) foot += '账号库订单历史尚未读完，更早的记录可能未包含。';
+      if (hc.library && hc.library.stale) foot += '账号库缓存已过期，可到「免费」页刷新。';
       box.appendChild(el('p', { class: 'form-hint', text: foot }));
+    } else {
+      var hg = state.data.historyGiveaways;
+      var all = (hg && hg.items) || [];
+      var gq = state.giveawayQuery.trim().toLowerCase();
+      var list = all.filter(function (g) {
+        if (gq && (g.title || '').toLowerCase().indexOf(gq) < 0) return false;
+        if (state.giveawayFilter === 'owned') return !!g.owned;
+        if (state.giveawayFilter === 'unowned') return !g.owned;
+        return true;
+      });
+      if (state.giveawaySort === 'price') {
+        list.sort(function (a, b) {
+          return (Number(b.price) || 0) - (Number(a.price) || 0) || String(a.title || '').localeCompare(String(b.title || ''));
+        });
+      } else if (state.giveawaySort === 'title') {
+        list.sort(function (a, b) { return String(a.title || '').localeCompare(String(b.title || '')); });
+      }
+      if (!all.length) {
+        box.appendChild(el('div', { class: 'empty' }, icon('gift'),
+          el('span', { class: 'empty-title', text: '还没有 Epic 赠送历史' }),
+          el('span', { class: 't-footnote', text: '内置赠送历史快照加载失败或为空，请稍后重试。' })));
+        return;
+      }
+      if (!list.length) {
+        box.appendChild(el('div', { class: 'empty' }, icon('gift'),
+          el('span', { class: 'empty-title', text: '没有匹配的游戏' }),
+          el('span', { class: 't-footnote', text: '换个关键词或筛选条件试试' })));
+        return;
+      }
+      box.appendChild(el('div', { class: 'list' }, list.map(function (g) {
+        var subBits = ['Epic 赠送 · 最近 ' + (g.latest_date || '—')];
+        if (g.count > 1) subBits.push('共赠送 ' + g.count + ' 次');
+        if (g.owned && g.acquired_at) subBits.push('入库于 ' + fmtNice(g.acquired_at));
+        else if (g.owned) subBits.push('已在库中');
+        var tag = g.owned
+          ? el('span', { class: 'tag is-ok' }, icon('checkCircle'), el('span', { text: '已领取' }))
+          : el('span', { class: 'tag is-muted' }, icon('clock'), el('span', { text: '未领取' }));
+        var priceNode = g.price ? el('span', { class: 'row-price', text: fmtMoney(g.price) }) : null;
+        return el('div', { class: 'list-row' },
+          thumb({ title: g.title }),
+          el('div', { class: 'row-main' },
+            el('span', { class: 'row-title', text: g.title || '未命名游戏' }),
+            el('span', { class: 'row-sub', text: subBits.join(' · ') })
+          ),
+          el('div', { class: 'row-end' }, tag, priceNode)
+        );
+      })));
+      var gst = (hg && hg.stats) || {};
+      var gfoot = '共 ' + (hg.total || 0) + ' 款 Epic 历史赠送的 PC 游戏（已领取 ' + (gst.owned_count || 0) + ' 款';
+      if (gst.owned_priced_count) gfoot += '，其中 ' + gst.owned_priced_count + ' 款收录原价，合计 ' + fmtMoney(gst.owned_value_cents);
+      gfoot += '）。';
+      if (gq || state.giveawayFilter !== 'all') gfoot += '当前筛选显示 ' + list.length + ' / ' + all.length + ' 款。';
+      gfoot += '原价为 Epic 美区标价，仅作参考。清单更新于 ' + ((hg && hg.updated_at) || '—') + '。';
+      box.appendChild(el('p', { class: 'form-hint', text: gfoot }));
     }
   }
 

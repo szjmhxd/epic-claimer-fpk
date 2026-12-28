@@ -85,6 +85,16 @@ def _iso(epoch):
     return datetime.fromtimestamp(float(epoch)).astimezone().isoformat(timespec="seconds")
 
 
+def _iso_ts(raw):
+    """把 ISO 时间字符串转成秒级时间戳；解析失败返回 0。"""
+    if not raw:
+        return 0.0
+    try:
+        return float(datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp())
+    except (ValueError, OSError):
+        return 0.0
+
+
 def normalize_run_times(value):
     """把界面输入的 "09:20, 21:20" 规范成 "09:20,21:20"；非法抛 ValueError。"""
     if isinstance(value, (list, tuple)):
@@ -462,48 +472,114 @@ class WebContext:
         return {"ok": True, "total": total, "limit": limit, "items": items[:limit],
                 "library": self.library_view(state, library)}
 
+    def _owned_records(self, state, library, catalog):
+        """汇总「账号库订单 + 本软件领取记录」中的已拥有游戏，并映射到赠送历史目录条目。"""
+        records = {}
+        offers = (library or {}).get("offers") or {}
+        for oid, meta in offers.items():
+            if not isinstance(meta, dict):
+                continue
+            title = str(meta.get("title") or "")
+            entry = self.epic.catalog_lookup(catalog, oid, title)
+            if not entry:
+                continue
+            rec = {
+                "source": "library",
+                "offer_id": oid,
+                "title": title,
+                "acquired_at": meta.get("obtained_at") or "",
+                "acquired_ts": float(meta.get("obtained_ts") or 0),
+            }
+            old = records.get(entry["key"])
+            if old is None or (rec["acquired_ts"] and (not old["acquired_ts"] or rec["acquired_ts"] < old["acquired_ts"])):
+                records[entry["key"]] = rec
+        for h in (state.data.get("history") or []):
+            title = str(h.get("title") or "")
+            entry = self.epic.catalog_lookup(catalog, h.get("offer_id") or "", title)
+            if not entry:
+                continue
+            ts = _iso_ts(h.get("time") or "")
+            rec = {
+                "source": "app",
+                "offer_id": str(h.get("offer_id") or ""),
+                "title": title,
+                "acquired_at": h.get("time") or "",
+                "acquired_ts": ts,
+            }
+            old = records.get(entry["key"])
+            if old is None or old.get("source") != "app":
+                records[entry["key"]] = rec
+        return records
+
     def api_history_claimed(self):
+        epic = self.epic
         state = self.load_state()
-        library = self.epic.load_library(self.cfg)
+        library = epic.load_library(self.cfg)
+        catalog = epic.get_giveaway_catalog()
         seen = {}
         for it in (state.data.get("offers_seen") or {}).values():
             if it.get("offer_id") and not seen.get(it["offer_id"]):
                 seen[it["offer_id"]] = it
         items = []
         local_ids = set()
+        local_titles = set()
         local_total = 0
         for h in reversed(state.data.get("history") or []):
             info = seen.get(h.get("offer_id") or "") or {}
             st = h.get("status") or "claimed"
             oid = h.get("offer_id") or ""
+            title = h.get("title") or info.get("title") or ""
             if oid:
                 local_ids.add(oid)
+            tn = epic.normalize_game_title(title)
+            if tn:
+                local_titles.add(tn)
             local_total += 1
+            acquired_ts = _iso_ts(h.get("time") or "")
+            entry = epic.catalog_lookup(catalog, oid, title)
             items.append({
                 "offer_id": oid,
-                "title": h.get("title") or info.get("title") or "",
+                "title": title,
                 "image": info.get("image") or "",
                 "slug": info.get("slug") or "",
                 "store_url": store_url(info.get("slug") or ""),
                 "status": st,
                 "status_text": "新领取" if st == "claimed" else "当时已在库",
                 "time": h.get("time") or "",
+                "acquired_at": h.get("time") or "",
+                "acquired_ts": acquired_ts,
                 "promo_end": h.get("promo_end") or "",
                 "source": "app",
-                "in_library": self.epic.library_has(library, {
-                    "offer_id": h.get("offer_id"), "namespace": info.get("namespace") or "",
-                }),
+                "price": int(entry.get("price") or 0) if entry else 0,
+                "currency": (entry or {}).get("currency") or "USD",
+                "giveaway_title": (entry or {}).get("title") or "",
+                "in_library": epic.library_has(library, {
+                    "offer_id": h.get("offer_id"), "namespace": info.get("namespace") or "", "title": title,
+                }, catalog),
             })
         # 账号库（Epic 订单历史）里已有、但本软件本地领取记录没有的游戏也列出来：
-        # 以前这里只看 state.history，用户会误以为「账号已同步但历史领取没查到」。
+        # 入库时间取订单的 createdAtMillis（实际入库时间），用于倒序排序与展示。
         lib_items = []
+        lib_total_matched = 0
         for oid, meta in (library.get("offers") or {}).items():
             if not isinstance(meta, dict) or oid in local_ids:
                 continue
             info = seen.get(oid) or {}
             title = meta.get("title") or info.get("title") or "未命名游戏"
+            tn = epic.normalize_game_title(title)
+            if tn and tn in local_titles:
+                continue
+            lib_total_matched += 1
             image = info.get("image") or ""
             slug = info.get("slug") or ""
+            ts = float(meta.get("obtained_ts") or 0)
+            acquired_at = meta.get("obtained_at") or ""
+            if not acquired_at and ts > 0:
+                try:
+                    acquired_at = epic.iso_local(datetime.fromtimestamp(ts))
+                except (OSError, OverflowError, ValueError):
+                    acquired_at = ""
+            entry = epic.catalog_lookup(catalog, oid, title)
             lib_items.append({
                 "offer_id": oid,
                 "title": title,
@@ -513,16 +589,135 @@ class WebContext:
                 "status": "in_library",
                 "status_text": "账号库已拥有",
                 "time": "",
+                "acquired_at": acquired_at,
+                "acquired_ts": ts,
                 "promo_end": "",
                 "source": "library",
                 "in_library": True,
+                "price": int(entry.get("price") or 0) if entry else 0,
+                "currency": (entry or {}).get("currency") or "USD",
+                "giveaway_title": (entry or {}).get("title") or "",
             })
         items.extend(lib_items)
+        # 同一游戏在订单历史里可能出现多次（重复领取 / 不同版本同名），列表按归一化标题合并，保留最早入库的一条
+        merged = {}
+        order = []
+        for row in items:
+            key = epic.normalize_game_title(row.get("title") or "") or row.get("offer_id") or ""
+            if key not in merged:
+                merged[key] = row
+                order.append(key)
+                continue
+            old = merged[key]
+            if old.get("source") == "app":
+                continue
+            if row.get("source") == "app":
+                merged[key] = row
+            elif row.get("acquired_ts") and (not old.get("acquired_ts") or row["acquired_ts"] < old["acquired_ts"]):
+                merged[key] = row
+        items = [merged[k] for k in order]
+        # 按游戏实际入库时间倒序；没有入库时间的旧记录排在后面
+        items.sort(key=lambda r: (-(r.get("acquired_ts") or 0), str(r.get("title") or "").lower()))
+        owned_value = sum(int(r.get("price") or 0) for r in items if r.get("price"))
+        unique_lib_total = sum(1 for r in items if r.get("source") == "library")
         return {
             "ok": True,
             "total": len(items),
             "local_total": local_total,
-            "library_total": len(lib_items),
+            "library_total": unique_lib_total,
+            "library_order_count": len(library.get("offers") or {}),
+            "owned_value_cents": owned_value,
+            "currency": "USD",
+            "library": self.library_view(state, library),
+            "items": items,
+        }
+
+    def api_history_giveaways(self):
+        """Epic 送过的 PC 游戏历史（来自内置快照），标记是否已在库，并附美区原价统计。"""
+        epic = self.epic
+        state = self.load_state()
+        library = epic.load_library(self.cfg)
+        catalog = epic.get_giveaway_catalog()
+        records = self._owned_records(state, library, catalog)
+        owned_titles = {}
+        owned_base = {}
+        owned_base_suffixed = {}
+        for rec in records.values():
+            title = rec.get("title") or ""
+            tn = epic.normalize_game_title(title)
+            bn = epic.base_game_title(title)
+            if tn:
+                owned_titles.setdefault(tn, rec)
+            if bn:
+                owned_base.setdefault(bn, rec)
+                if bn != tn:
+                    owned_base_suffixed.setdefault(bn, rec)
+        items = []
+        owned_count = 0
+        catalog_value = 0
+        owned_value = 0
+        priced_count = 0
+        owned_priced = 0
+        for g in catalog.get("games") or []:
+            price = int(g.get("price") or 0)
+            if price:
+                priced_count += 1
+                catalog_value += price
+            rec = records.get(g.get("key") or "")
+            if rec is None:
+                aliases = [g.get("title") or ""] + list(g.get("titles") or [])
+                for t in aliases:
+                    tn = epic.normalize_game_title(t)
+                    bn = epic.base_game_title(t)
+                    if tn and tn in owned_titles:
+                        rec = owned_titles[tn]
+                        break
+                    if bn and bn != tn and bn in owned_base:
+                        rec = owned_base[bn]
+                        break
+                    if bn and bn == tn and bn in owned_base_suffixed:
+                        rec = owned_base_suffixed[bn]
+                        break
+            owned = rec is not None
+            if owned:
+                owned_count += 1
+                if price:
+                    owned_priced += 1
+                    owned_value += price
+            items.append({
+                "key": g.get("key") or "",
+                "title": g.get("title") or "",
+                "titles": g.get("titles") or [g.get("title") or ""],
+                "latest_date": g.get("latest_date") or "",
+                "first_date": g.get("first_date") or "",
+                "dates": g.get("dates") or [],
+                "count": int(g.get("count") or 0),
+                "link": g.get("link") or "",
+                "price": price,
+                "currency": g.get("currency") or "USD",
+                "owned": owned,
+                "owned_source": (rec or {}).get("source") or "",
+                "acquired_at": (rec or {}).get("acquired_at") or "",
+                "acquired_ts": (rec or {}).get("acquired_ts") or 0,
+                "owned_title": (rec or {}).get("title") or "",
+            })
+        items.sort(key=lambda r: (r.get("latest_date") or "", str(r.get("title") or "").lower()), reverse=True)
+        return {
+            "ok": True,
+            "total": len(items),
+            "updated_at": catalog.get("updated_at") or "",
+            "source_note": "Epic 历史赠送记录来自公开清单，原价为 Epic 美区标价，仅作参考",
+            "stats": {
+                "catalog_count": len(items),
+                "priced_count": priced_count,
+                "catalog_value_cents": catalog_value,
+                "owned_count": owned_count,
+                "owned_priced_count": owned_priced,
+                "owned_value_cents": owned_value,
+                "library_count": int(library.get("count") or 0),
+                "currency": "USD",
+                "updated_at": catalog.get("updated_at") or "",
+            },
             "library": self.library_view(state, library),
             "items": items,
         }
@@ -624,7 +819,7 @@ class WebContext:
                 })
         except OSError:
             pass
-        items.sort(key=lambda x: x["mtime_ts"], reverse=True)
+        items.sort(key=lambda x: (x["mtime_ts"], x["name"]), reverse=True)
         return {"ok": True, "dir": d, "files": items[:60], "total": len(items)}
 
     def debug_file(self, name):
@@ -1039,6 +1234,8 @@ def make_handler(ctx):
                         return self._json(200, ctx.api_history_free(int((qs.get("limit") or ["200"])[0] or 200)))
                     if path == "/api/history/claimed":
                         return self._json(200, ctx.api_history_claimed())
+                    if path == "/api/history/giveaways":
+                        return self._json(200, ctx.api_history_giveaways())
                     if path == "/api/notifications":
                         return self._json(200, ctx.api_notifications())
                     if path == "/api/logs":

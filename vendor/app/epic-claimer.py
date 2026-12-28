@@ -34,13 +34,14 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import uuid
 from datetime import datetime, timedelta
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.7.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -984,6 +985,129 @@ LIBRARY_MAX_PAGES = 300
 LIBRARY_SYNC_BUDGET_MS = 120000  # 单次同步最多在浏览器内读取 120 秒，避免卡住页面探测
 LIBRARY_LOCK = threading.RLock()
 
+# ---------------------------------------------------------------------------
+# Epic 每周赠送历史 / 美区原价快照（由 scripts/build-giveaway-catalog.py 生成）
+# ---------------------------------------------------------------------------
+GIVEAWAY_CATALOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "epic-giveaways.json")
+_GIVEAWAY_CATALOG_CACHE = {"path": "", "mtime": 0.0, "data": None}
+_EDITION_SUFFIXES = (
+    "standard edition", "complete edition", "deluxe edition", "definitive edition",
+    "ultimate edition", "gold edition", "premium edition", "enhanced edition",
+    "game of the year edition", "digital deluxe edition", "special edition",
+    "next stop", "next level edition", "sunset edition", "starter edition",
+    "the complete edition", "anniversary edition", "remastered",
+)
+
+
+def normalize_game_title(text):
+    """标题归一化：去商标符号/变音符，小写，& → and，非字母数字 → 空格。"""
+    s = str(text or "")
+    for ch in ("\u2122", "\u00ae", "\u00a9"):
+        s = s.replace(ch, "")
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    s = s.lower().replace("&", " and ")
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def base_game_title(text):
+    """去掉常见版本后缀后的标题（用于「标准版 / 豪华版 / 终极版」等标题对齐）。"""
+    n = normalize_game_title(text)
+    changed = True
+    while changed:
+        changed = False
+        for suf in _EDITION_SUFFIXES:
+            if n.endswith(" " + suf) and len(n) > len(suf) + 3:
+                n = n[: -(len(suf) + 1)].strip()
+                changed = True
+    return n
+
+
+def _empty_catalog():
+    return {
+        "games": [], "by_offer": {}, "by_title": {}, "by_base": {},
+        "count": 0, "priced_count": 0, "updated_at": "", "currency": "USD",
+    }
+
+
+def get_giveaway_catalog(path=None):
+    """加载并缓存赠送历史目录（按文件 mtime 失效）；文件缺失时返回空目录，不影响核心领取。"""
+    path = path or GIVEAWAY_CATALOG_FILE
+    cache = _GIVEAWAY_CATALOG_CACHE
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        if cache.get("path") == path and cache.get("data") is not None:
+            return cache["data"]
+        return _empty_catalog()
+    if cache.get("path") == path and cache.get("mtime") == mtime and cache.get("data") is not None:
+        return cache["data"]
+    catalog = _empty_catalog()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        games = raw.get("games") if isinstance(raw, dict) else []
+        if not isinstance(games, list):
+            games = []
+        out_games = []
+        for g in games:
+            if not isinstance(g, dict):
+                continue
+            entry = dict(g)
+            entry["title"] = str(entry.get("title") or "").strip()
+            entry["key"] = str(entry.get("key") or normalize_game_title(entry["title"]))
+            entry["epic_ids"] = [str(x) for x in (entry.get("epic_ids") or []) if x]
+            entry["price_id"] = str(entry.get("price_id") or "")
+            try:
+                entry["price"] = max(0, int(entry.get("price") or 0))
+            except (TypeError, ValueError):
+                entry["price"] = 0
+            entry["currency"] = str(entry.get("currency") or "USD")
+            out_games.append(entry)
+            for oid in catalog_entry_ids(entry):
+                catalog["by_offer"].setdefault(oid, entry)
+            titles = [entry["title"]] + [str(t) for t in (entry.get("titles") or []) if t]
+            for t in titles:
+                tn = normalize_game_title(t)
+                if tn:
+                    catalog["by_title"].setdefault(tn, entry)
+                    bn = base_game_title(t)
+                    if bn and bn not in catalog["by_base"]:
+                        catalog["by_base"][bn] = entry
+        catalog["games"] = out_games
+        catalog["count"] = len(out_games)
+        catalog["priced_count"] = sum(1 for g in out_games if g.get("price"))
+        catalog["updated_at"] = str(raw.get("updated_at") or "") if isinstance(raw, dict) else ""
+        catalog["currency"] = str(raw.get("currency") or "USD") if isinstance(raw, dict) else "USD"
+    except (OSError, ValueError):
+        return _empty_catalog()
+    _GIVEAWAY_CATALOG_CACHE.update({"path": path, "mtime": mtime, "data": catalog})
+    return catalog
+
+
+def catalog_entry_ids(entry):
+    if not entry:
+        return set()
+    out = set(str(x) for x in (entry.get("epic_ids") or []) if x)
+    if entry.get("price_id"):
+        out.add(str(entry["price_id"]))
+    return out
+
+
+def catalog_lookup(catalog, offer_id="", title=""):
+    """按 offerId → 归一化标题 → 去版本后缀标题的顺序，在赠送历史目录里找游戏。"""
+    if not catalog:
+        return None
+    oid = str(offer_id or "").strip()
+    if oid and oid in (catalog.get("by_offer") or {}):
+        return catalog["by_offer"][oid]
+    tn = normalize_game_title(title)
+    if tn and tn in (catalog.get("by_title") or {}):
+        return catalog["by_title"][tn]
+    bn = base_game_title(title)
+    if bn and bn in (catalog.get("by_base") or {}):
+        return catalog["by_base"][bn]
+    return None
+
 
 def login_hint(state_name):
     return LOGIN_HINTS.get(state_name or "unknown", LOGIN_HINTS["unknown"])
@@ -1010,7 +1134,7 @@ def library_path(cfg):
 
 def empty_library():
     return {
-        "version": 1,
+        "version": 2,
         "synced_at": "",
         "synced_ts": 0,
         "last_attempt_at": "",
@@ -1021,6 +1145,8 @@ def empty_library():
         "next_page_token": "",
         "offers": {},
         "namespaces": {},
+        "titles": {},
+        "base_titles": {},
         "last_error": "",
         "login_state": "",
     }
@@ -1033,10 +1159,13 @@ def load_library(cfg):
             raw = json.load(fh)
         if isinstance(raw, dict):
             data.update(raw)
-            if not isinstance(data.get("offers"), dict):
-                data["offers"] = {}
-            if not isinstance(data.get("namespaces"), dict):
-                data["namespaces"] = {}
+            for key in ("offers", "namespaces", "titles", "base_titles"):
+                if not isinstance(data.get(key), dict):
+                    data[key] = {}
+            try:
+                data["version"] = int(data.get("version") or 1)
+            except (TypeError, ValueError):
+                data["version"] = 1
     except (OSError, ValueError):
         pass
     return data
@@ -1054,9 +1183,75 @@ def save_library(cfg, data):
             pass
 
 
+def _item_obtained_ts(it):
+    """订单条目的入库时间（秒）。兼容 obtained_ts / createdAtMillis / createdAt。"""
+    for key in ("obtained_ts", "created_ts", "created_at_millis", "createdAtMillis"):
+        try:
+            val = float(it.get(key) or 0)
+        except (TypeError, ValueError):
+            val = 0.0
+        if val > 0:
+            return val / 1000.0 if val > 1e11 else val
+    raw = it.get("obtained_at") or it.get("createdAt") or it.get("created_at") or ""
+    if raw:
+        try:
+            return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _library_rebuild_indexes(data):
+    titles, base_titles = {}, {}
+    for oid, meta in (data.get("offers") or {}).items():
+        if not isinstance(meta, dict):
+            continue
+        title = str(meta.get("title") or "").strip()
+        if not title:
+            continue
+        tn = normalize_game_title(title)
+        if tn:
+            titles.setdefault(tn, {"offer_id": oid, "title": title, "obtained_ts": meta.get("obtained_ts") or 0})
+        bn = base_game_title(title)
+        if bn:
+            base_titles.setdefault(bn, {"offer_id": oid, "title": title, "obtained_ts": meta.get("obtained_ts") or 0})
+    data["titles"] = titles
+    data["base_titles"] = base_titles
+    return data
+
+
+def _library_add_offer(data, oid, ns, title, obtained_ts=0.0, source=""):
+    """把一条订单写入 library 缓存（同一 offerId 多次入库保留最早时间）。"""
+    oid = str(oid or "").strip()
+    ns = str(ns or "").strip()
+    title = str(title or "").strip()
+    if not oid and not ns:
+        return False
+    old = (data.get("offers") or {}).get(oid) if oid else None
+    old_ts = float(old.get("obtained_ts") or 0) if isinstance(old, dict) else 0.0
+    ts = float(obtained_ts or 0)
+    if old is not None:
+        if not title:
+            title = str(old.get("title") or "")
+        if ts > 0 and (old_ts <= 0 or ts < old_ts):
+            old_ts = ts
+        else:
+            ts = old_ts
+    meta = {"namespace": ns, "title": title, "obtained_ts": ts}
+    if ts > 0:
+        meta["obtained_at"] = iso_local(datetime.fromtimestamp(ts))
+    if source and old is None:
+        meta["source"] = source
+    if oid:
+        data.setdefault("offers", {})[oid] = meta
+    if ns:
+        data.setdefault("namespaces", {})[ns] = {"offer_id": oid, "title": title}
+    return True
+
+
 def build_library_from_items(items, pages=0, now_ts=None, login_state="logged_in", truncated=False, next_page_token=""):
     now_ts = now_ts or time.time()
-    offers, namespaces, identities = {}, {}, set()
+    data = empty_library()
     for it in items or []:
         if not isinstance(it, dict):
             continue
@@ -1065,23 +1260,17 @@ def build_library_from_items(items, pages=0, now_ts=None, login_state="logged_in
         title = str(it.get("title") or "").strip()
         if not oid and not ns:
             continue
-        if oid:
-            offers[oid] = {"namespace": ns, "title": title}
-        if ns:
-            namespaces[ns] = {"offer_id": oid, "title": title}
-        identities.add(oid or ("ns:" + ns))
-    data = empty_library()
+        _library_add_offer(data, oid, ns, title, _item_obtained_ts(it))
+    _library_rebuild_indexes(data)
     data.update({
         "synced_at": iso_local(),
         "synced_ts": now_ts,
         "last_attempt_at": iso_local(),
         "source": "epic_account_orders",
         "pages": int(pages or 0),
-        "count": len(identities),
+        "count": len(data["offers"]),
         "truncated": bool(truncated),
         "next_page_token": truncate(str(next_page_token or ""), 512),
-        "offers": offers,
-        "namespaces": namespaces,
         "last_error": "",
         "login_state": login_state or "logged_in",
     })
@@ -1115,14 +1304,15 @@ def mark_library_owned(cfg, game, title="", source="app_claim", now_ts=None):
     with LIBRARY_LOCK:
         data = load_library(cfg)
         changed = False
-        if oid and oid not in data["offers"]:
-            data["offers"][oid] = {"namespace": ns, "title": title, "source": source}
+        if oid and oid not in data.get("offers", {}):
+            _library_add_offer(data, oid, ns, title, float(now_ts or time.time()), source=source)
             changed = True
-        if ns and ns not in data["namespaces"]:
-            data["namespaces"][ns] = {"offer_id": oid, "title": title, "source": source}
+        if ns and ns not in data.get("namespaces", {}):
+            data.setdefault("namespaces", {})[ns] = {"offer_id": oid, "title": title}
             changed = True
         if changed:
-            data["count"] = max(int(data.get("count") or 0), len(data["offers"]))
+            _library_rebuild_indexes(data)
+            data["count"] = max(int(data.get("count") or 0), len(data.get("offers") or {}))
             data["last_marked_at"] = iso_local()
             save_library(cfg, data)
     return data
@@ -1133,20 +1323,60 @@ def library_stale(cfg, library=None, now_ts=None):
     if ttl_hours <= 0:
         return True
     library = library if library is not None else load_library(cfg)
+    try:
+        version = int(library.get("version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    if version < 2:
+        # v1 快照没有入库时间，升级后自动重新同步一次
+        return True
     synced_ts = float(library.get("synced_ts") or 0)
     if synced_ts <= 0:
         return True
     return (now_ts or time.time()) - synced_ts >= ttl_hours * 3600
 
 
-def library_has(library, game):
+def library_has(library, game, catalog=None):
+    """判断游戏是否已在 Epic 账号库：先精确匹配 offerId/namespace，再用赠送目录的别名 offerId 与标题兜底。"""
     if not library or not isinstance(game, dict):
         return False
     oid = str(game.get("offer_id") or "").strip()
     ns = str(game.get("namespace") or "").strip()
     offers = library.get("offers") or {}
     namespaces = library.get("namespaces") or {}
-    return bool((oid and oid in offers) or (ns and ns in namespaces))
+    if (oid and oid in offers) or (ns and ns in namespaces):
+        return True
+    catalog = catalog if catalog is not None else get_giveaway_catalog()
+    entry = catalog_lookup(catalog, oid, game.get("title") or "")
+    if entry and (catalog_entry_ids(entry) & set(offers)):
+        # 免费活动的 offerId / namespace 与订单历史里记录的「游戏本体」offerId 往往不同（例如神秘游戏），
+        # 通过赠送目录里同一游戏的本体 price_id / 历史活动 offerId 做别名匹配
+        return True
+    title = game.get("title") or (entry or {}).get("title") or ""
+    tn = normalize_game_title(title)
+    if not tn:
+        return False
+    titles = library.get("titles")
+    if isinstance(titles, dict) and titles:
+        if tn in titles:
+            return True
+        bn = base_game_title(title)
+        if bn and bn != tn and bn in (library.get("base_titles") or {}):
+            return True
+        return False
+    # 旧版 library 没有 titles 索引时扫描 offers（最多几百条）
+    bn = base_game_title(title)
+    for meta in offers.values():
+        if not isinstance(meta, dict):
+            continue
+        lt = normalize_game_title(meta.get("title") or "")
+        if not lt:
+            continue
+        if lt == tn:
+            return True
+        if bn and bn != tn and base_game_title(meta.get("title") or "") == bn:
+            return True
+    return False
 
 
 def apply_library_to_state(state, library, games, now=None):
@@ -1207,16 +1437,29 @@ def _order_history_js(url):
     const orders = (body && body.orders) || [];
     out.pages += 1;
     for (const o of orders) {
-      const its = (o && o.items) || [];
+      if (!o) continue;
+      const ost = String(o.orderStatus || '');
+      if (ost && /refund|cancel|fail|revoke/i.test(ost)) continue;
+      const its = o.items || [];
+      let ts = Number(o.createdAtMillis || o.created_at_millis || 0) || 0;
+      if (!ts && o.createdAt) {
+        const parsed = Date.parse(String(o.createdAt));
+        if (!isNaN(parsed)) ts = parsed;
+      }
+      if (ts > 1e11) ts = ts / 1000;
       for (const it of its) {
         if (!it) continue;
         const oid = String(it.offerId || it.offer_id || '').trim();
         const ns = String(it.namespace || '').trim();
         if (!oid && !ns) continue;
         const key = oid + '|' + ns;
-        if (seen[key]) continue;
-        seen[key] = 1;
-        out.items.push({ offer_id: oid, namespace: ns, title: String(it.description || it.title || '') });
+        if (seen[key] != null) {
+          const prev = out.items[seen[key]];
+          if (ts > 0 && (!prev.obtained_ts || ts < prev.obtained_ts)) prev.obtained_ts = ts;
+          continue;
+        }
+        seen[key] = out.items.length;
+        out.items.push({ offer_id: oid, namespace: ns, title: String(it.description || it.title || ''), obtained_ts: ts });
       }
     }
     next = String((body && body.nextPageToken) || (data && data.nextPageToken) || '');

@@ -477,6 +477,42 @@ a { color: var(--accent-text); }
 .history-library-note .spinner { width: 14px; height: 14px; margin-top: 2px; }
 .history-library-note.is-warn { color: var(--warn-text); }
 
+/* 历史页：筛选栏、价值统计卡与价格标签 */
+.segmented button { white-space: nowrap; }
+.segmented--three button { padding: 0 var(--space-2); font-size: var(--text-footnote); }
+.history-filters { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-4); }
+.history-filters .field[type="search"] { flex: 1 1 11rem; min-width: 0; }
+.history-filters .filter-select {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 7.5rem;
+  padding: 0 var(--space-3);
+  -webkit-appearance: auto;
+  appearance: auto;
+  font-size: var(--text-subhead);
+  cursor: pointer;
+}
+.value-card .value-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: center;
+  margin-top: var(--space-2);
+}
+.value-main, .value-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.value-number { font: 700 var(--text-title-2) / 28px var(--font); color: var(--label); overflow-wrap: anywhere; }
+.value-caption { font-size: var(--text-footnote); line-height: 18px; color: var(--label-2); }
+.value-item { padding-left: var(--space-3); border-left: 1px solid var(--separator); }
+.value-item-num { font: 600 var(--text-headline) / 22px var(--font); color: var(--label); overflow-wrap: anywhere; }
+.value-item-label { font-size: var(--text-caption-1); line-height: 16px; color: var(--label-2); overflow-wrap: anywhere; }
+.value-note { margin: var(--space-3) 0 0; color: var(--label-2); overflow-wrap: anywhere; }
+.row-price { font-size: var(--text-footnote); line-height: 18px; font-weight: 600; color: var(--label); white-space: nowrap; }
+@media (max-width: 560px) {
+  .value-card .value-grid { grid-template-columns: 1fr 1fr; }
+  .value-main { grid-column: 1 / -1; }
+  .value-item { padding-left: 0; border-left: 0; }
+}
+
 /* ---------- 限免游戏卡 ---------- */
 .game-card {
   background: var(--bg-cell);

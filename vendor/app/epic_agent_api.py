@@ -513,6 +513,10 @@ def make_agent_handler(server):
                         data["latest_journal"] = runs[0] if runs else None
                         data["journal_dir"] = epic.journal_root(cfg)
                         return self._json(200, data)
+                    if path == "/api/agent/history/claimed":
+                        return self._json(200, ctx.api_history_claimed())
+                    if path == "/api/agent/history/giveaways":
+                        return self._json(200, ctx.api_history_giveaways())
                     if path == "/api/agent/journal/runs":
                         try:
                             limit = int((qs.get("limit") or ["10"])[0] or 10)

@@ -21,17 +21,19 @@
 | 页面 | 能做什么 |
 | --- | --- |
 | **免费** | 顶部**账号卡**：**浏览器登录状态**（已登录 Epic / 未登录 Epic / 被安全验证 / 浏览器不可达，含检测时间、耗时与登录指引，未登录时给出步骤并可点「重新检测登录」自动探测）与 **Epic 账号库（免费游戏核对）**（显示上次同步时间、条目数、缓存小时数、来源与错误，可点「刷新账号库」）；当前限免卡片（封面、**是否已领取 / 已在库**、状态来源、失败原因、**免费时间窗口与剩余倒计时 + 剩余进度条**、在 Epic 查看）、**即将免费**列表、下次自动检查时间与失败重试时间；工具栏 **立即领取**（手动触发守护进程执行并自动刷新结果） |
-| **历史** | **历史免费游戏**（每次检查累计的免费场次，含历史状态与「Epic 账号库已确认 / 账号库未找到」，可按名称筛选）与 **领取记录**（本软件领取 / 确认的在库记录 + Epic 账号库订单历史里的游戏，标注「新领取 / 当时已在库 / 账号库已拥有」，按本地时间与订单历史顺序展示）；顶部显示账号库核对进度与上次同步时间 |
+| **历史** | 顶部**游戏库价值卡**（已领取免费游戏估值、已领取 / 全部数量、历史赠送总价值，按 Epic 美区原价参考）；三个分段：**免费记录**（历史免费场次，含历史状态与「Epic 账号库已确认 / 账号库未找到」，筛选名称）、**在库中**（Epic 账号库订单历史 + 本软件领取记录，合并同款重复订单，按**实际入库时间**倒序，支持按名称搜索、按来源筛选，标注「入库于 / 领取于」与美区原价）、**Epic 送过**（内置 Epic 历史赠送 PC 游戏清单，标记是否已领取与入库时间，支持搜索、按领取状态筛选、按赠送日期 / 原价 / 名称排序）；顶部显示账号库核对进度与上次同步时间 |
 | **通知** | 统一 / 特殊 Webhook 渠道状态、**四类事件**（领取成功 / 领取失败 / 登录丢失 / 无法访问）的统一开关与特殊渠道开关、**心跳状态**（上次成功、下次时间、次数、失败原因）、按事件**发送测试通知**、上次运行结果（逐游戏状态与失败原因）、**通知记录**（含渠道：统一 / 特殊）、**运行轨迹与截图**（最近 10 次运行可切换，逐步查看动作 / 耗时 / 消息 / 点击坐标与目标文案 / 页面 URL / 截图缩略图 / 页面文本，可下载 `journal.json`；运行中每 3 秒自动刷新）、**运行日志**（最近 120 行 + 下载完整 `claimer.log`）、**失败截图与页面快照**（领取失败 / 登录丢失 / 安全验证 / 异常时自动保存的 PNG 截图与 txt，可在线预览、查看原图、下载，自动保留最新 80 个） |
 | **设置** | **Epic 登录态导入**（从 Ego / Chrome 导出的 `epic-cookies.json` 替换飞牛 Chrome 浏览器的 Epic 登录态并自动验证）、在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、**统一 Webhook URL** 与**特殊 Webhook URL**（各自可清除、留空不改）、**事件独立开关**（领取成功 / 领取失败 / 登录丢失 / 无法访问，及登录丢失 / 无法访问是否走特殊渠道）、**心跳开关与间隔**、通知冷却、**账号库缓存小时数**（`LIBRARY_CACHE_HOURS`，默认 6，0 表示每次刷新）、**Agent API 高权限密钥**（生成带有效期的临时 Key、一次性明文复制、查看 / 吊销 Key 与监听状态） —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
 
 | 浅色 · 宽屏 | 深色 · 宽屏 |
 | --- | --- |
 | ![免费页-浅色](docs/screenshots/free-desktop-light.png) | ![免费页-深色](docs/screenshots/free-desktop-dark.png) |
-| **历史·免费记录 / 领取记录** | **通知页** |
-| ![历史免费记录](docs/screenshots/history-free-desktop-light.png) ![历史领取记录](docs/screenshots/history-claimed-desktop-light.png) | ![通知页](docs/screenshots/notify-desktop-light.png) |
-| **设置页（深色）** | **手机宽度（浅色 / 深色）** |
-| ![设置页](docs/screenshots/settings-desktop-dark.png) | ![手机浅色](docs/screenshots/free-mobile-light.png) ![手机深色](docs/screenshots/history-mobile-dark.png) |
+| **历史·免费记录 / 在库中** | **历史·Epic 送过（含价值统计）** |
+| ![历史免费记录](docs/screenshots/history-free-desktop-light.png) ![历史在库中](docs/screenshots/history-library-desktop-light.png) | ![历史 Epic 送过](docs/screenshots/history-giveaways-desktop-light.png) |
+| **历史·在库中（手机深色）** | **历史·Epic 送过（手机深色）** |
+| ![历史在库中-手机深色](docs/screenshots/history-library-mobile-dark.png) | ![历史 Epic 送过-手机深色](docs/screenshots/history-giveaways-mobile-dark.png) |
+| **通知页** | **设置页（深色）** |
+| ![通知页](docs/screenshots/notify-desktop-light.png) | ![设置页](docs/screenshots/settings-desktop-dark.png) |
 | **运行轨迹与截图（通知页）** | **Agent API 高权限密钥（设置页）** |
 | ![运行轨迹-浅色](docs/screenshots/journal-desktop-light.png) ![运行轨迹-手机深色](docs/screenshots/journal-mobile-dark.png) | ![Agent Key-深色](docs/screenshots/agent-keys-desktop-dark.png) ![Agent Key-手机浅色](docs/screenshots/agent-keys-mobile-light.png) |
 | **登录状态与 Epic 账号库（免费页）** | **账号库核对与未登录指引（手机）** |
@@ -44,7 +46,8 @@
 - **复用现有登录态**：不保存 Epic 账号密码；默认直接复用飞牛「Chrome 浏览器」里的会话（与 `jlc-sign` 凭证同步同一套 CDP 习惯）。飞牛浏览器过不了登录验证时，可用 `scripts/export_epic_cookies.py` 从本机 Ego / Chrome 导出 Epic Cookie，在界面「设置 → Epic 登录态」导入：Cookie 仅在内存中经 CDP 写入飞牛 Chrome 浏览器（由浏览器自身保存），不写入应用数据目录、不写日志、不回显。
 - **免费列表纯 HTTP**：调用 Epic 公开的 `freeGamesPromotions` 接口，同时给出「当前免费」与「即将免费」。
 - **幂等**：本地 `state.json` 记录每个 offer 的领取状态与场次结束时间，已领过的自动跳过；同一 offer 新一期免费活动会重新尝试。
-- **进入页面自动探测登录与账号库核对**：打开管理界面后自动检测飞牛 Chrome 浏览器 CDP 与 Epic 登录态，结果写入 `state.json` 并在免费页顶部展示；未登录 / 被安全验证 / 浏览器不可达时给出对应指引。登录正常后（或点「刷新账号库」）在已登录的 Epic 账号页同源读取**订单历史**（按 `nextPageToken` 翻页，最多 300 页 / 120 秒；未读完会标「未读完」并提示），核对当前限免与历史免费游戏是否已在库——命中库缓存的游戏直接标为「已在库」并跳过结算页，历史页也按账号库而非只按本软件领取记录标注状态；结果写入 `library.json` 缓存（`LIBRARY_CACHE_HOURS` 默认 6 小时，0 = 每次刷新），期限内复用缓存减少探测；领取成功 / 已在库时增量更新缓存。「历史 → 领取记录」会合并展示 Epic 账号库里的游戏（标注「账号库已拥有」，来自订单历史，含免费领取与购买），不再只显示本软件领取记录。
+- **进入页面自动探测登录与账号库核对**：打开管理界面后自动检测飞牛 Chrome 浏览器 CDP 与 Epic 登录态，结果写入 `state.json` 并在免费页顶部展示；未登录 / 被安全验证 / 浏览器不可达时给出对应指引。登录正常后（或点「刷新账号库」）在已登录的 Epic 账号页同源读取**订单历史**（按 `nextPageToken` 翻页，最多 300 页 / 120 秒；未读完会标「未读完」并提示），同时记录每笔订单的**实际入库时间**（`createdAtMillis`）；核对时除精确 offerId / namespace 外，还会通过内置赠送目录的别名 offerId 与归一化标题兜底（免费活动 offerId 与订单里的游戏本体 offerId 往往不同，例如神秘游戏 Monument Valley 3 / DEATHLOOP），命中库缓存的游戏直接标为「已在库」并跳过结算页，首页与历史免费记录也会把旧的「领取失败 / 已错过」纠偏为「已在库」；结果写入 `library.json` 缓存（`LIBRARY_CACHE_HOURS` 默认 6 小时，0 = 每次刷新），期限内复用缓存减少探测；领取成功 / 已在库时增量更新缓存。
+- **Epic 赠送历史与游戏库价值**：内置 Epic 历史赠送 PC 游戏快照（`vendor/app/data/epic-giveaways.json`，由 `scripts/build-giveaway-catalog.py` 合并 `josephmate/EpicFreeGamesList` 赠送记录与 Epic Games Launcher GraphQL 美区原价生成，当前 653 款、597 款有原价），运行时离线可用；「历史 → 在库中」按实际入库时间倒序并合并同款重复订单，支持搜索与按来源筛选，显示每款游戏美区原价；「历史 → Epic 送过」逐款标记是否已领取、入库时间与价格，支持搜索、领取状态筛选与按赠送日期 / 原价 / 名称排序；顶部价值卡汇总「已领取免费游戏估值」与「历史赠送总价值」。原价与赠送清单均为公开数据参考，未收录原价的游戏不计入估值。
 - **结算页安全验证识别**：结算页点击后若弹出 hCaptcha / Cloudflare Turnstile / reCAPTCHA 等跨域 iframe 人机验证，会立刻记为「下单后遇到安全验证 / 人机校验」（被安全验证拦截）并保存失败截图，不再误报等待订单超时或重复点击；人机验证需在飞牛「Chrome 浏览器」里手动完成一次。
 - **失败与事件可观测**：失败原因分类（浏览器 CDP 不可达 / 未登录 / 被安全验证拦截 / 结算页未找到下单按钮 / 验证码 / 下单超时 / 接口失败 / 脚本异常），失败时把页面**文本快照 + PNG 截图**落到 `debug/`（`*-login.png` / `*-security.png` / `*-fail.png` / `*-exception.png`），界面「通知」页可直接预览与下载，同时把结构化消息发给 Webhook Hub。
 - **运行轨迹与逐步截图**：每次运行（定时 / 手动 / CLI）生成 `journal/<run_id>/journal.json` + 步骤 PNG，记录做了什么、点击坐标与按钮文案、当时页面 URL / 标题 / 文本摘要、截图与失败级别；通知页可切换查看并下载 JSON，Agent API 可实时轮询。自动保留最近 30 次、每次最多 40 张截图。
@@ -92,7 +95,9 @@ epic-claimer-fpk/
 ├─ vendor/app/epic_claimer_web.py  内嵌 Web 管理界面服务（HTTP API + 静态资源 + unix socket）
 ├─ vendor/app/epic_agent_api.py    Agent API 临时 Key 存储与独立 HTTP 监听（仅存在有效 Key 时启动）
 ├─ vendor/app/ui/              管理界面前端（index.html / app.css / app.js / favicon.svg，无外链、无内联脚本）
+├─ vendor/app/data/epic-giveaways.json  Epic 历史赠送 PC 游戏清单 + 美区原价快照（随 fpk 打包，离线可用）
 ├─ scripts/build-fpk.mjs       零依赖 fpk 打包脚本（Windows 可跑，沿用 fygo-cdp-forward-fpk 模板）
+├─ scripts/build-giveaway-catalog.py  重新生成赠送历史与美区原价快照（GitHub 镜像拉清单 + Epic Launcher GraphQL 查价）
 ├─ scripts/setup_webhook_hub.py  用 Webhook Hub Agent API 一键建会话 + 三条任务（领取结果 / 登录丢失与无法访问 / 心跳监测）
 ├─ scripts/export_epic_cookies.py  Windows 本机从 Ego / Edge / Chrome 导出 Epic 登录 Cookie（epic-cookies.json），供界面导入飞牛 Chrome 浏览器
 ├─ tests/                      单元测试 + Web 接口测试 + CDP 集成测试（本地 Chrome + mock 站点）
@@ -109,7 +114,7 @@ epic-claimer-fpk/
 
 **安装步骤**
 
-1. 把 `dist/epic-claimer_1.6.1_all.fpk` 拷到 NAS。
+1. 把 `dist/epic-claimer_1.7.0_all.fpk` 拷到 NAS。
 2. fnOS 应用中心 → 手动安装 → 选择该 fpk（从 1.0.0 升级会保留配置与状态；升级向导里会尽量保留原有数据）。
 3. 装完自动启动，桌面会出现 **Epic 免费游戏** 图标（点开即图形界面），并在约 15 秒后进行首次自检：正常会直接领取当前免费游戏；若未登录 / CDP 不通，会按失败原因发 Webhook 通知（未配置 `WEBHOOK_URL` 时只写本地日志）。
 
@@ -232,6 +237,18 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 - 通知页「运行轨迹与截图」：可切换最近 10 次运行，查看每步耗时、点击坐标与目标文案、页面地址、截图缩略图（新标签页看原图）、页面文本摘要，或下载 `journal.json`；存在 `running` 轨迹时每 3 秒自动刷新。
 - 文件位置：`/var/apps/epic-claimer/var/journal/`（与失败快照 `debug/` 并存，不替代 `debug/*-fail.*`）。Agent API 可直接读取：`GET /api/agent/journal/latest`。
 
+## 历史记录、Epic 赠送清单与游戏库价值
+
+- **数据来源**：赠送记录来自公开仓库 [josephmate/EpicFreeGamesList](https://github.com/josephmate/EpicFreeGamesList)（仅保留 PC 记录、按归一化标题合并同一游戏多次限免）；原价通过 Epic Games Launcher 公共 GraphQL `Catalog.searchStore(country=US)` 查询，金额单位为美分、币种 USD（Epic 美区标价，仅作参考，不等同实付金额或国区价格）。重新生成快照：
+  ```powershell
+  python scripts/build-giveaway-catalog.py --workers 8
+  ```
+  脚本会尝试 GitHub 镜像 `https://v4.gh-proxy.org/`，结果写入 `vendor/app/data/epic-giveaways.json` 并随 fpk 打包，运行时无需联网查询历史清单。
+- **账户库核对**：`library.json` v2 为每条订单保存 `offer_id`、`namespace`、`title`、`obtained_ts` / `obtained_at`（来自订单 `createdAtMillis`），并生成 `titles` / `base_titles` 索引。核对当前 / 历史免费游戏时依次匹配：精确 `offerId` / `namespace` → 赠送目录中同一游戏的别名 offerId（`price_id` / 历史活动 `epic_ids`）→ 归一化标题 / 去版本后缀标题兜底。因此免费活动 offerId 与订单里的游戏本体 offerId 不同（如 Monument Valley 3 `c44e…` vs `359f…`）也能识别为「已在库」，首页不再误显示「领取失败」。
+- **在库中**：Epic 账号库订单（含免费领取与购买）+ 本软件领取记录，按归一化标题合并同款重复订单（保留最早入库时间），按 `acquired_ts` 倒序排列（无入库时间的旧记录排最后）；支持按名称搜索、按来源筛选（全部来源 / 本软件领取 / Epic 账号库）；每行显示实际入库时间与匹配到的美区原价。
+- **Epic 送过**：展示全部 653 款历史赠送 PC 游戏，逐款标记已领取 / 未领取（同时参考账号库订单与本地领取记录）、入库时间；支持名称搜索、领取状态筛选、按赠送日期 / 原价从高到低 / 名称排序。
+- **价值统计**：历史页顶部的价值卡显示「已领取免费游戏估值」（账号库 + 本地领取记录中能匹配到赠送历史且有美区原价的游戏原价之和）、「已领取 / 全部」数量与「历史赠送总价值」；未收录原价的游戏不计入估值，并在卡片底部注明。
+
 ## Agent API（临时高权限 Key，可选）
 
 - **生成**：管理界面「设置 → Agent API 高权限密钥」填写用途 / 领取人（写入日志用于区分调用方）与有效期（1–1440 分钟，默认 60），点击「生成高权限 Key」。明文 `epk_…` **只显示一次**；服务端只保存 SHA-256 摘要、前缀与有效期。Key 为高权限（`read` + `run`：读取监控数据与触发领取 / 测试通知 / 心跳；不能管理其他 Key，避免提权）。
@@ -259,6 +276,8 @@ curl -H "Authorization: Bearer $KEY" -X POST $BASE/api/agent/actions/login-check
 | GET | `/api/agent/status` | 轻量实时状态（守护进程状态、是否运行中、最新轨迹摘要、下次运行计划、登录状态 `login`、账号库 `library`） |
 | GET | `/api/agent/overview` | 完整概览（免费列表、计数、上次运行、脱敏配置视图、最新轨迹摘要、登录状态与账号库状态） |
 | GET | `/api/agent/library` | 登录状态与 Epic 账号库缓存（同步时间、条目数、是否过期、最近错误；不回显订单明细） |
+| GET | `/api/agent/history/claimed` | 「在库中」列表（账号库 + 本地领取，按实际入库时间倒序、合并同款，含美区原价与估值） |
+| GET | `/api/agent/history/giveaways` | Epic 送过的 PC 游戏清单（是否已领取、原价、价值统计） |
 | GET | `/api/agent/journal/runs?limit=20` | 最近运行轨迹列表 |
 | GET | `/api/agent/journal/latest` | 最新一次运行完整轨迹（无记录返回 `run: null`） |
 | GET | `/api/agent/journal/run?id=<run_id>` | 指定运行完整轨迹 |
@@ -323,7 +342,7 @@ curl -H "Authorization: Bearer $KEY" -X POST $BASE/api/agent/actions/login-check
 | `logs/lifecycle.log` | 安装 / 升级 / 启动 / 停止记录 |
 | `debug/*-fail.txt` / `*-fail.png` | 失败时的页面 URL + 文本快照与页面截图（诊断页面改版用，不含 Cookie；登录丢失为 `*-login.*`、安全验证为 `*-security.*`、异常为 `*-exception.*`；自动保留最新 80 个） |
 | `journal/<run_id>/journal.json` + `*.png` | 每次运行的逐步轨迹（动作、耗时、点击坐标与按钮文案、页面 URL / 文本摘要、截图）；保留最近 30 次、单次最多 40 张截图 |
-| `library.json` | Epic 账号库缓存（订单历史核对结果：`synced_at` / `offers` / `namespaces` / 条目数、`pages`、`truncated` 是否未读完、来源、最近一次错误、登录状态）；`LIBRARY_CACHE_HOURS` 内复用，减少重复探测；只保存游戏标识与名称，不保存完整订单或支付信息 |
+| `library.json` | Epic 账号库缓存 v2（订单历史核对结果：`synced_at` / `offers`（每条含 `offer_id` / `namespace` / `title` / `obtained_ts` / `obtained_at`）/ `namespaces` / `titles` / `base_titles` / 条目数、`pages`、`truncated` 是否未读完、来源、最近一次错误、登录状态）；`LIBRARY_CACHE_HOURS` 内复用，减少重复探测；只保存游戏标识、名称与入库时间，不保存完整订单号或支付信息 |
 | `agent_keys.json` | Agent API 临时 Key 记录（只存 `epk_` 前缀、SHA-256 摘要、名称、有效期、吊销 / 最近使用；不存明文；尝试 `chmod 600`） |
 
 ## 安全说明
@@ -332,7 +351,7 @@ curl -H "Authorization: Bearer $KEY" -X POST $BASE/api/agent/actions/login-check
 - `WEBHOOK_URL` / `WEBHOOK_SPECIAL_URL` 含接收 Token：只写在权限 600 的 `epic-claimer.env`（以及 `data/` 下 gitignored 的本地草稿），日志与界面里一律脱敏（`mask_secret`）；界面只显示域名前缀与尾号。
 - 管理界面鉴权：只监听飞牛统一网关的 Unix Socket（`app.sock`，权限 666 供网关进程连接），**不开放页面 TCP 端口**，登录态由飞牛统一校验，应用不设访问令牌或密码（与 `xiaomi-camera-viewer` 一致）。只有显式开启 `WEB_TCP=1` 调试时才会在 `WEB_HOST:WEB_PORT` 上额外提供 HTTP（请自行限制来源）。
 - 可选 Agent API：仅在存在有效临时 Key 时监听 `AGENT_API_HOST:AGENT_API_PORT`（默认 `0.0.0.0:8640`，HTTP 明文）；Key 形如 `epk_…`，只存 SHA-256、明文只显示一次、有效期 1–1440 分钟且可随时吊销，不提供管理 Key 的 API 以防提权，写操作需 `run` scope；吊销全部 Key 后立即停止监听。不需要 Agent API 时请吊销所有 Key，或将其限制在 Tailscale / 可信局域网。
-- 运行轨迹与失败快照中的截图可能包含 Epic 页面上的账号昵称或订单信息：只保存在应用数据目录（仅本机网关界面与持有效 Key 的 Agent 可读），提 Issue 时请注意打码。`library.json` 只保存订单历史中游戏的 offerId / namespace / 标题，用于核对是否已在库，不保存价格、订单号等支付信息；日志只记录同步到的条目数与页数，不打印订单明细。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「导入 Epic 登录态」「重新检测登录」「刷新账号库」「保存白名单设置项」，保存设置时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
+- 运行轨迹与失败快照中的截图可能包含 Epic 页面上的账号昵称或订单信息：只保存在应用数据目录（仅本机网关界面与持有效 Key 的 Agent 可读），提 Issue 时请注意打码。`library.json` 只保存订单历史中游戏的 offerId / namespace / 标题 / 入库时间，用于核对是否已在库与排序，不保存价格、订单号等支付信息；日志只记录同步到的条目数与页数，不打印订单明细。内置的 `vendor/app/data/epic-giveaways.json` 只含公开的 Epic 历史赠送游戏名称、日期、公开 offerId 与美区标价，不包含任何账号数据，也不会在运行时上传本地游戏库。界面写操作只有「立即领取」「发送测试通知」「立即心跳」「导入 Epic 登录态」「重新检测登录」「刷新账号库」「保存白名单设置项」，保存设置时只写回 `epic-claimer.env` 的白名单键，不会读取或回显明文 Token。
 - 不向任何第三方上报数据；只访问 Epic 官方域名（界面卡片封面图直连 Epic CDN）、本机 CDP 与你配置的 Webhook Hub。
 - 自动化领取处于 Epic 服务条款的灰色地带，存在风控 / 封号理论风险，请自行评估（建议用不常用的小号先试）。
 

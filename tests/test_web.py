@@ -996,6 +996,93 @@ class LibraryWebTests(unittest.TestCase):
         self.assertEqual(res2["items"][0]["source"], "app")
         self.assertEqual(res2["items"][1]["offer_id"], "paid-or-old-1")
 
+    def _write_catalog(self, games):
+        path = os.path.join(self.data_dir, "fake-catalog.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "updated_at": "2026-12-28", "currency": "USD", "games": games}, fh)
+        return epic.get_giveaway_catalog(path)
+
+    def test_library_has_matches_promo_offer_via_catalog_alias_and_title(self):
+        # 真实账号订单里记录的是游戏本体 offerId/namespace，与每周免费活动 offerId/namespace 不同：
+        # 通过赠送目录里的 price_id / 历史活动 offerId 及标题兜底，当前限免应显示「已在库中」而不是「领取失败」
+        catalog = self._write_catalog([
+            {"title": "Monument Valley 3", "titles": ["Monument Valley 3"], "key": "monument valley 3",
+             "epic_ids": ["promo-mv3"], "price_id": "base-mv3", "price": 1499, "currency": "USD",
+             "latest_date": "2026-12-24", "first_date": "2026-12-24", "count": 1},
+        ])
+        lib = epic.build_library_from_items([
+            {"offer_id": "base-mv3", "namespace": "real-game-ns", "title": "Monument Valley 3",
+             "createdAtMillis": 1798430590148},
+        ])
+        promo_game = {"offer_id": "promo-mv3", "namespace": "promo-ns", "title": "Monument Valley 3"}
+        self.assertTrue(epic.library_has(lib, promo_game, catalog))
+        # 标题兜底：连 price_id 都对不上时，仍能按归一化标题确认
+        lib2 = epic.build_library_from_items([
+            {"offer_id": "some-other-id", "namespace": "some-other-ns", "title": "Monument Valley 3"},
+        ])
+        self.assertTrue(epic.library_has(lib2, promo_game, catalog))
+        # 概览/历史免费游戏被纠偏为 already_owned（不再显示 failed）
+        state = epic.State.load(self.state_path)
+        state.data["offers"]["promo-mv3"] = {
+            "offer_id": "promo-mv3", "namespace": "promo-ns", "title": "Monument Valley 3",
+            "status": "failed", "reason": "等待订单结果超时", "updated_at": epic.iso_local(self.now),
+            "promo_end": "2027-01-01T00:00:00+08:00",
+        }
+        game = {"offer_id": "promo-mv3", "namespace": "promo-ns", "title": "Monument Valley 3",
+                "start_epoch": time.time() - 3600, "end_epoch": time.time() + 86400,
+                "end": "2027-01-01T00:00:00+08:00"}
+        with mock.patch.object(epic, "get_giveaway_catalog", return_value=catalog):
+            row = epic_claimer_web.enrich_game(epic, state, game, time.time(), library=lib)
+        self.assertEqual(row["status"], "already_owned")
+        self.assertEqual(row["status_source"], "library")
+        self.assertTrue(row["in_library"])
+
+    def test_history_claimed_sorted_by_actual_acquired_time(self):
+        epic.save_library_snapshot(self.cfg, [
+            {"offer_id": "older", "namespace": "n1", "title": "Older Game", "createdAtMillis": 1767225600000},
+            {"offer_id": "unknown", "namespace": "n3", "title": "Unknown Time"},
+            {"offer_id": "newer", "namespace": "n2", "title": "Newer Game", "obtained_ts": 1798000000},
+        ], pages=1)
+        res = self.ctx.api_history_claimed()
+        self.assertEqual([r["title"] for r in res["items"]], ["Newer Game", "Older Game", "Unknown Time"])
+        self.assertTrue(res["items"][0]["acquired_at"].startswith("2026-12-"))
+        self.assertTrue(res["items"][1]["acquired_at"].startswith("2026-01-01"))
+        self.assertEqual(res["items"][2]["acquired_at"], "")
+        self.assertEqual(res["items"][0]["acquired_ts"], 1798000000)
+        # 订单历史 JS 必须采集入库时间
+        js = epic._order_history_js("https://accounts.epicgames.com/account/v2/payment/ajaxGetOrderHistory")
+        self.assertIn("createdAtMillis", js)
+        self.assertIn("obtained_ts", js)
+
+    def test_history_giveaways_marks_owned_and_value(self):
+        catalog = self._write_catalog([
+            {"title": "Monument Valley 3", "titles": ["Monument Valley 3"], "key": "monument valley 3",
+             "epic_ids": ["promo-mv3"], "price_id": "base-mv3", "price": 1499, "currency": "USD",
+             "latest_date": "2026-12-24", "first_date": "2026-12-24", "count": 1},
+            {"title": "DEATHLOOP", "titles": ["DEATHLOOP"], "key": "deathloop",
+             "epic_ids": ["promo-dl"], "price_id": "base-dl", "price": 5999, "currency": "USD",
+             "latest_date": "2025-06-05", "first_date": "2025-06-05", "count": 1},
+            {"title": "Unclaimed Game", "titles": ["Unclaimed Game"], "key": "unclaimed game",
+             "epic_ids": ["promo-unclaimed"], "price_id": "", "price": 0, "currency": "USD",
+             "latest_date": "2024-01-01", "first_date": "2024-01-01", "count": 1},
+        ])
+        epic.save_library_snapshot(self.cfg, [
+            {"offer_id": "base-mv3", "namespace": "ns-mv3", "title": "Monument Valley 3",
+             "createdAtMillis": 1798430590148},
+        ], pages=1)
+        with mock.patch.object(epic, "get_giveaway_catalog", return_value=catalog):
+            res = self.ctx.api_history_giveaways()
+        self.assertEqual(res["total"], 3)
+        self.assertEqual(res["stats"]["owned_count"], 1)
+        self.assertEqual(res["stats"]["owned_value_cents"], 1499)
+        self.assertEqual(res["stats"]["catalog_value_cents"], 7498)
+        mv3 = next(x for x in res["items"] if x["title"] == "Monument Valley 3")
+        self.assertTrue(mv3["owned"])
+        self.assertEqual(mv3["owned_source"], "library")
+        self.assertTrue(mv3["acquired_at"])
+        self.assertFalse(next(x for x in res["items"] if x["title"] == "DEATHLOOP")["owned"])
+        self.assertEqual(res["items"][0]["title"], "Monument Valley 3")
+
 
 if __name__ == "__main__":
     unittest.main()
