@@ -1716,6 +1716,7 @@
         var ev = r.event || '';
         var isAlert = ev === 'claim_failed' || ev === 'login_lost' || ev === 'unreachable';
         var evText = EVENT_TEXT[ev] || ev || '通知';
+        if (r.kind === 'expiry_reminder') evText = '领取提醒';
         var chan = r.channel && r.channel !== '统一' ? ' · ' + r.channel + '渠道' : '';
         return el('div', { class: 'result-row' },
           el('div', { class: 'row-main' },
@@ -2522,7 +2523,7 @@ function settingsNavCategories(s) {
       : '从 Ego / Chrome 导入 Cookie';
     var keepDays = Number(s.journal_retention_days);
     return [
-      { id: 'schedule', title: '定时任务', sub: '每日 ' + times + ' · 赠送目录 ' + (Number(s.giveaway_update_hours) > 0 ? '每 ' + s.giveaway_update_hours + ' 小时更新' : '仅手动更新') },
+      { id: 'schedule', title: '定时任务', sub: '每日 ' + times + ' · 状态检查 ' + (s.daily_check_time || '关闭') + ' · 赠送目录 ' + (Number(s.giveaway_update_hours) > 0 ? '每 ' + s.giveaway_update_hours + ' 小时更新' : '仅手动更新') },
       { id: 'claim', title: '领取行为', sub: '超时 ' + s.page_timeout + 's / ' + s.claim_timeout + 's · 缓存 ' + s.library_cache_hours + 'h' },
       { id: 'login', title: 'Epic 登录态', sub: loginSub },
       { id: 'notify', title: '通知与心跳', sub: (s.webhook_configured ? '统一渠道已配置' : '统一渠道未配置') + ' · ' + (s.heartbeat_enabled ? '心跳每 ' + s.heartbeat_interval_min + ' 分钟' : '心跳关闭') },
@@ -2573,6 +2574,12 @@ function settingsNavCategories(s) {
     var upcomingList = el('ul', { class: 'run-list' }, (sch.upcoming_runs || []).map(function (r, idx) {
       return el('li', { class: idx === 0 ? 'is-next' : '', text: (idx === 0 ? '下次 ' : '') + fmtShort(new Date(r.epoch * 1000)) });
     }));
+    var dailyInput = el('input', { class: 'field', id: 'set-daily-check', type: 'text', inputmode: 'numeric', value: s.daily_check_time || '', placeholder: '18:00（留空关闭）', autocomplete: 'off' });
+    dailyInput.addEventListener('input', function () { state.settingsDirty = true; });
+    var activeReminders = sch.active_reminders || [];
+    var reminderNowText = activeReminders.length
+      ? activeReminders.map(function (r) { return '《' + r.title + '》已发 ' + r.count + '/' + r.total + '，下次 ' + whenText(r.next_ts); }).join('；')
+      : '暂无待发送提醒';
     var schedulePanel = [
       el('h2', { class: 'list-section-header', text: '定时任务' }),
       el('div', { class: 'list' },
@@ -2582,7 +2589,19 @@ function settingsNavCategories(s) {
           el('span', { class: 'static-value is-long', text: whenText(sch.next_run_at) })),
         el('div', { class: 'form-static' },
           el('div', { class: 'static-label', style: { flex: '1' } }, el('span', { text: '接下来 5 次检查时间' }), upcomingList)),
-        formRow('set-retry', '失败重试间隔（分钟）', '有失败项或未完成时，按这个间隔再次尝试（5–10080）', numberInput('set-retry', s.retry_cooldown_min, 5, 10080)),
+        formRow('set-daily-check', '每日领取状态检查时间', '遇到安全验证中断后，每天此时间核对一次是否已领取（默认 18:00；留空关闭）；有效期最后一天 18:00 起会提醒', dailyInput),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '下次状态检查' }), el('small', { text: '只核对是否已领取，不自动重试撞验证' })),
+          el('span', { class: 'static-value is-long', text: whenText(sch.next_daily_check_at) })),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '未领取提醒' }), el('small', { text: '有效期最后一天 18:00 发送第 1 次、之后每小时一次共 3 次；仅一天有效期的游戏检测到未领取后立即发送第 1 次，之后每小时一次共 3 次' })),
+          switchControl('set-reminder-enabled', '开启未领取到期提醒', !!s.reminder_enabled)),
+        formRow('set-reminder-count', '提醒次数', '每场限免最多提醒几次（1–12，默认 3）', numberInput('set-reminder-count', s.reminder_count, 1, 12)),
+        formRow('set-reminder-interval', '提醒间隔（分钟）', '多次提醒之间的间隔（5–1440，默认 60 分钟）', numberInput('set-reminder-interval', s.reminder_interval_min, 5, 1440)),
+        el('div', { class: 'form-static' },
+          el('div', { class: 'static-label' }, el('span', { text: '当前提醒进度' }), el('small', { text: '领取成功后自动停止后续提醒' })),
+          el('span', { class: 'static-value is-long', text: reminderNowText })),
+        formRow('set-retry', '失败重试间隔（分钟）', '有失败项或未完成时，按这个间隔再次尝试（5–10080）；遇到安全验证会中断并停止自动重试', numberInput('set-retry', s.retry_cooldown_min, 5, 10080)),
         formRow('set-giveaway-update', '历史赠送目录更新周期（小时）', '定时从公开清单拉取 Epic 历史赠送记录并补全原价（0–168）；0 表示只在「历史 → Epic 送过」里手动更新。全部来源失败时会按「无法访问」发通知，并继续使用本地目录', numberInput('set-giveaway-update', s.giveaway_update_hours, 0, 168))
       )
     ];
@@ -2660,7 +2679,7 @@ function settingsNavCategories(s) {
           el('div', { class: 'static-label' }, el('span', { text: '领取成功' }), el('small', { text: '成功领到新游戏时通知统一渠道' })),
           switchControl('set-notify-success', '领取成功通知', !!s.notify_success)),
         el('div', { class: 'form-static' },
-          el('div', { class: 'static-label' }, el('span', { text: '领取失败' }), el('small', { text: '下单失败 / 找不到按钮 / 超时 / 脚本异常等' })),
+          el('div', { class: 'static-label' }, el('span', { text: '领取失败 / 领取提醒' }), el('small', { text: '下单失败 / 找不到按钮 / 超时 / 脚本异常等；未领取到期提醒也通过此事件发送' })),
           switchControl('set-notify-failure', '领取失败通知', !!s.notify_failure)),
         el('div', { class: 'form-static' },
           el('div', { class: 'static-label' }, el('span', { text: '登录丢失' }), el('small', { text: 'Epic 未登录或被安全验证拦截，通知统一渠道' })),
@@ -2776,6 +2795,9 @@ function settingsNavCategories(s) {
 
   var FIELD_IDS = {
     run_times: 'set-run-times',
+    daily_check_time: 'set-daily-check',
+    reminder_count: 'set-reminder-count',
+    reminder_interval_min: 'set-reminder-interval',
     retry_cooldown_min: 'set-retry',
     notify_cooldown_hours: 'set-notify-cooldown',
     heartbeat_interval_min: 'set-heartbeat-interval',
@@ -2857,6 +2879,10 @@ function settingsNavCategories(s) {
     clearFieldErrors();
     var payload = {
       run_times: ($('#set-run-times') || {}).value || '',
+      daily_check_time: ($('#set-daily-check') || {}).value || '',
+      reminder_enabled: isOn('set-reminder-enabled'),
+      reminder_count: readNumber('set-reminder-count'),
+      reminder_interval_min: readNumber('set-reminder-interval'),
       retry_cooldown_min: readNumber('set-retry'),
       notify_cooldown_hours: readNumber('set-notify-cooldown'),
       heartbeat_interval_min: readNumber('set-heartbeat-interval'),

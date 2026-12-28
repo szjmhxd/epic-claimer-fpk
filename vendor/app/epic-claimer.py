@@ -41,7 +41,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.11.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -403,6 +403,10 @@ DEFAULTS = {
     "COUNTRY": "CN",
     "LOCALE": "zh-CN",
     "RUN_TIMES": "09:20,21:20",              # 每天定时领取的时刻（本地时间，逗号分隔）
+    "DAILY_CHECK_TIME": "18:00",             # 每天下午状态检查时刻（本地时间 HH:MM；空 = 关闭）；遇安全验证后据此检查是否领取
+    "REMINDER_ENABLED": "1",                 # 未领取到期提醒开关
+    "REMINDER_COUNT": "3",                   # 每场限免最多提醒次数（到期最后一天 / 仅一天有效期）
+    "REMINDER_INTERVAL_MIN": "60",           # 提醒间隔（分钟）
     "RETRY_COOLDOWN_MIN": "180",             # 有游戏未领到（失败/未登录）时的重试间隔（分钟）
     "CLAIM_TIMEOUT": "75",                   # 点击下单后等待订单结果的秒数
     "PAGE_TIMEOUT": "45",                    # 打开页面 / 等待按钮出现的秒数
@@ -479,6 +483,20 @@ class Config(dict):
 
     def bool(self, key):
         return str(self.get(key, "")).strip().lower() in ("1", "true", "yes", "on")
+
+    def daily_check_time(self):
+        """返回每天状态检查的 (hh, mm)；未配置或非法返回 None。"""
+        s = str(self.get("DAILY_CHECK_TIME", DEFAULTS["DAILY_CHECK_TIME"]) or "").strip().replace("：", ":")
+        if not s:
+            return None
+        try:
+            hh, mm = s.split(":", 1)
+            hh, mm = int(hh), int(mm)
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                return (hh, mm)
+        except ValueError:
+            pass
+        return None
 
     def run_times(self):
         out = []
@@ -1982,6 +2000,7 @@ def make_result(game, status, reason_cn="", detail="", snippet=""):
         "reason": reason_cn,
         "detail": truncate(detail, 500),
         "snippet": truncate(snippet, 400),
+        "promo_end": game.get("end") or "",
     }
 
 
@@ -2541,6 +2560,7 @@ class State:
             "version": 1, "offers": {}, "history": [], "last_run": {}, "notify": {},
             "offers_seen": {}, "notifications": [], "manual": {},
             "next_run_ts": 0, "next_retry_ts": 0,
+            "reminders": {}, "verification_blocks": {}, "daily_check": {},
         }
 
     @classmethod
@@ -2563,6 +2583,12 @@ class State:
                     st.data["notifications"] = []
                 if not isinstance(st.data.get("manual"), dict):
                     st.data["manual"] = {}
+                if not isinstance(st.data.get("reminders"), dict):
+                    st.data["reminders"] = {}
+                if not isinstance(st.data.get("verification_blocks"), dict):
+                    st.data["verification_blocks"] = {}
+                if not isinstance(st.data.get("daily_check"), dict):
+                    st.data["daily_check"] = {}
         except (OSError, ValueError):
             pass
         return st
@@ -2653,6 +2679,7 @@ def record_notification(state, payload, ok, note="", now=None, keep=60, channel=
         "message": truncate(payload.get("message") or "", 400),
         "ok": bool(ok),
         "note": note,
+        "kind": payload.get("kind") or "",
     }
     items = state.data.setdefault("notifications", [])
     items.append(item)
@@ -2797,7 +2824,8 @@ def build_login_lost_payload(login_state, detail, pending, run_info, now=None):
     now = now or now_local()
     if login_state == "security_check":
         reason = "Epic 安全验证拦截"
-        hint = "在飞牛「Chrome 浏览器」里打开 https://store.epicgames.com 手动通过一次人机验证"
+        hint = ("已中断自动领取，之后每天 18:00 检查一次是否领取；请在飞牛「Chrome 浏览器」里打开 https://store.epicgames.com "
+                "手动完成验证并领取（有效期最后一天 18:00 起或仅一天有效期会每小时提醒一次，共三次）")
     else:
         reason = "未登录 Epic 账号"
         hint = "在飞牛「Chrome 浏览器」里打开 https://www.epicgames.com 重新登录一次 Epic 账号"
@@ -3398,6 +3426,370 @@ def maybe_send_heartbeat(cfg, state, log, runner=None, force=False):
 
 
 # ---------------------------------------------------------------------------
+# 安全验证阻断、每日状态检查与未领取到期提醒
+# ---------------------------------------------------------------------------
+def game_promo_end_ts(game):
+    """返回限免结束时间戳（秒）；无法解析返回 0。"""
+    try:
+        ts = float(game.get("end_epoch") or 0)
+        if ts > 0:
+            return ts
+    except (TypeError, ValueError):
+        pass
+    dt = parse_iso(game.get("end"))
+    return dt.timestamp() if dt else 0.0
+
+
+def game_is_one_day(game):
+    """限免有效期只有一天（≤ 24 小时）的场次。"""
+    s = parse_iso(game.get("start"))
+    e = parse_iso(game.get("end"))
+    if s and e:
+        return (e - s).total_seconds() <= 24 * 3600 + 300
+    end_ts = game_promo_end_ts(game)
+    return bool(end_ts and 0 < end_ts - time.time() <= 24 * 3600 + 300)
+
+
+def game_is_last_day(game, now_ts=None):
+    """按本地日期判断今天是否为该限免的最后一天。"""
+    end_ts = game_promo_end_ts(game)
+    if not end_ts:
+        return False
+    now_ts = time.time() if now_ts is None else now_ts
+    end_dt = datetime.fromtimestamp(end_ts).astimezone()
+    now_dt = datetime.fromtimestamp(now_ts).astimezone()
+    return end_dt.date() == now_dt.date()
+
+
+def _reminder_key(offer_id, end):
+    return f"{offer_id or ''}|{end or ''}"
+
+
+def mark_verification_blocked(state, item, now=None):
+    """记录某场限免领取时遇到安全验证，后续自动计划不再重复撞验证（手动「立即领取」仍可重试）。"""
+    now = now or now_local()
+    offer_id = (item or {}).get("offer_id") or ""
+    end = (item or {}).get("promo_end") or (item or {}).get("end") or ""
+    if not offer_id:
+        return None
+    key = _reminder_key(offer_id, end)
+    block = {
+        "offer_id": offer_id,
+        "title": (item or {}).get("title") or "",
+        "end": end,
+        "end_epoch": game_promo_end_ts(item),
+        "since": iso_local(now),
+        "since_ts": now.timestamp(),
+        "reason": (item or {}).get("reason") or "需要安全验证",
+    }
+    state.data.setdefault("verification_blocks", {})[key] = block
+    return block
+
+
+def is_verification_blocked(state, game, now_ts=None):
+    blocks = state.data.get("verification_blocks") or {}
+    key = _reminder_key((game or {}).get("offer_id"), (game or {}).get("end"))
+    block = blocks.get(key)
+    if not isinstance(block, dict):
+        return False
+    end_ts = game_promo_end_ts(game)
+    now_ts = time.time() if now_ts is None else now_ts
+    if end_ts and now_ts >= end_ts:
+        blocks.pop(key, None)
+        return False
+    return True
+
+
+def clear_verification_block(state, offer_id, end=None):
+    blocks = state.data.get("verification_blocks") or {}
+    for key, block in list(blocks.items()):
+        if block.get("offer_id") != offer_id:
+            continue
+        if end is not None and end != "" and block.get("end") and block.get("end") != end:
+            continue
+        blocks.pop(key, None)
+
+
+def prune_verification_blocks(state, now_ts=None):
+    blocks = state.data.get("verification_blocks") or {}
+    now_ts = time.time() if now_ts is None else now_ts
+    for key, block in list(blocks.items()):
+        end_ts = float(block.get("end_epoch") or 0)
+        if end_ts and now_ts >= end_ts:
+            blocks.pop(key, None)
+
+
+def cancel_reminder(state, offer_id, end=None):
+    reminders = state.data.get("reminders") or {}
+    for rem in reminders.values():
+        if rem.get("offer_id") != offer_id:
+            continue
+        if end is not None and end != "" and rem.get("end") and rem.get("end") != end:
+            continue
+        if rem.get("status") == "active":
+            rem["status"] = "cancelled"
+            rem["next_ts"] = 0
+
+
+def ensure_reminder(cfg, state, game, now_ts, kind, log=None):
+    """为未领取的限免安排提醒：立即发送第 1 次，之后按 REMINDER_INTERVAL_MIN 重复到 REMINDER_COUNT 次。"""
+    if not cfg.bool("REMINDER_ENABLED"):
+        return None
+    key = _reminder_key(game.get("offer_id"), game.get("end"))
+    reminders = state.data.setdefault("reminders", {})
+    old = reminders.get(key)
+    if isinstance(old, dict) and old.get("status") in ("active", "done"):
+        return old
+    end_ts = game_promo_end_ts(game)
+    if end_ts and now_ts >= end_ts:
+        return None
+    total = max(1, cfg.int("REMINDER_COUNT", 3))
+    interval = max(1, cfg.int("REMINDER_INTERVAL_MIN", 60))
+    rem = {
+        "key": key,
+        "offer_id": game.get("offer_id") or "",
+        "title": game.get("title") or "?",
+        "start": game.get("start") or "",
+        "end": game.get("end") or "",
+        "end_epoch": end_ts,
+        "one_day": bool(game_is_one_day(game)),
+        "kind": kind,
+        "status": "active",
+        "count": 0,
+        "created_ts": now_ts,
+        "created_at": iso_local(datetime.fromtimestamp(now_ts).astimezone()),
+        "next_ts": now_ts,
+        "next_at": iso_local(datetime.fromtimestamp(now_ts).astimezone()),
+        "last_sent_ts": 0,
+        "last_sent_at": "",
+    }
+    reminders[key] = rem
+    if log:
+        reason = "仅一天有效期，检测后立即提醒" if kind == "one_day" else "今天是有效期最后一天"
+        log(f"已安排未领取提醒：《{rem['title']}》（{reason}，免费至 {rem['end'] or '未知'}）；立即发送第 1 次，之后每 {interval} 分钟一次，共 {total} 次")
+    return rem
+
+
+def handle_reminders_for_games(cfg, state, games, now_ts, log=None, include_last_day=False):
+    """同步当前免费游戏：已领取则取消提醒/解除验证阻断；未领取的仅一天场次/最后一天场次安排提醒。"""
+    for g in games or []:
+        if state.is_done(g):
+            cancel_reminder(state, g.get("offer_id"), g.get("end"))
+            clear_verification_block(state, g.get("offer_id"), g.get("end"))
+            continue
+        if not cfg.bool("REMINDER_ENABLED"):
+            continue
+        if game_is_one_day(g):
+            ensure_reminder(cfg, state, g, now_ts, "one_day", log)
+        elif include_last_day and game_is_last_day(g, now_ts):
+            ensure_reminder(cfg, state, g, now_ts, "last_day", log)
+
+
+def sync_reminders_after_run(cfg, state, log):
+    """每次领取运行结束后：为仅一天有效期的未领取游戏立即安排提醒；已领取的取消。"""
+    current = (state.data.get("last_offers") or {}).get("current") or []
+    if not current:
+        return
+    handle_reminders_for_games(cfg, state, current, time.time(), log, include_last_day=False)
+    prune_reminders(state)
+    state.save()
+
+
+def prune_reminders(state, now_ts=None, keep=80):
+    reminders = state.data.get("reminders") or {}
+    now_ts = time.time() if now_ts is None else now_ts
+    for key, rem in list(reminders.items()):
+        end_epoch = float(rem.get("end_epoch") or 0)
+        created = float(rem.get("created_ts") or 0)
+        if (end_epoch and end_epoch < now_ts - 7 * 86400) or (created and created < now_ts - 30 * 86400):
+            reminders.pop(key, None)
+    if len(reminders) > keep:
+        for key in sorted(reminders, key=lambda k: reminders[k].get("created_ts") or 0)[:-keep]:
+            reminders.pop(key, None)
+
+
+def build_reminder_payload(rem, count, total, now=None):
+    """未领取到期提醒：复用 claim_failed 事件以命中 Webhook Hub 现有「领取结果通知」路由，kind 区分提醒。"""
+    now = now or now_local()
+    title = rem.get("title") or "?"
+    expires = rem.get("end") or "未知"
+    kind_text = "仅限今日" if rem.get("one_day") else "今天是最后一天"
+    message = (
+        f"Epic 领取提醒（第 {count}/{total} 次）：《{title}》尚未领取（{kind_text}，免费有效期至 {expires}）。"
+        "请打开飞牛「Chrome 浏览器」访问 https://store.epicgames.com 手动完成验证并领取；领取成功后将停止提醒。"
+        f"时间 {now.strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+    return _base_payload(
+        "claim_failed", "warn", message, now,
+        kind="expiry_reminder",
+        offer_id=rem.get("offer_id") or "",
+        title=title,
+        expires_at=expires,
+        reminder_count=int(count),
+        reminder_total=int(total),
+        one_day=bool(rem.get("one_day")),
+    )
+
+
+def process_due_reminders(cfg, state, log, now_ts=None):
+    """发送到期的未领取提醒；返回本次发送条数。"""
+    if not cfg.bool("REMINDER_ENABLED"):
+        return 0
+    now_ts = time.time() if now_ts is None else now_ts
+    total = max(1, cfg.int("REMINDER_COUNT", 3))
+    interval_sec = max(1, cfg.int("REMINDER_INTERVAL_MIN", 60)) * 60
+    reminders = state.data.get("reminders") or {}
+    sent = 0
+    changed = False
+    for key, rem in list(reminders.items()):
+        if rem.get("status") != "active":
+            continue
+        end_epoch = float(rem.get("end_epoch") or 0)
+        if end_epoch and now_ts >= end_epoch:
+            rem["status"] = "expired"
+            rem["next_ts"] = 0
+            changed = True
+            log(f"领取提醒结束：《{rem.get('title') or '?'}》限免已过期，停止后续提醒")
+            continue
+        if state.is_done({"offer_id": rem.get("offer_id"), "end": rem.get("end")}):
+            rem["status"] = "cancelled"
+            rem["next_ts"] = 0
+            changed = True
+            log(f"领取提醒取消：《{rem.get('title') or '?'}》已领取/已在库")
+            continue
+        next_ts = float(rem.get("next_ts") or 0)
+        if next_ts and now_ts < next_ts:
+            continue
+        count = int(rem.get("count") or 0) + 1
+        payload = build_reminder_payload(rem, count, total, datetime.fromtimestamp(now_ts).astimezone())
+        ok = deliver_notification(cfg, state, payload, log, cooldown=False,
+                                  note=f"领取提醒第 {count}/{total} 次")
+        rem["count"] = count
+        rem["last_sent_ts"] = now_ts
+        rem["last_sent_at"] = iso_local(datetime.fromtimestamp(now_ts).astimezone())
+        rem["last_ok"] = bool(ok)
+        if count >= total:
+            rem["status"] = "done"
+            rem["next_ts"] = 0
+            rem["next_at"] = ""
+        else:
+            rem["next_ts"] = now_ts + interval_sec
+            rem["next_at"] = iso_local(datetime.fromtimestamp(rem["next_ts"]).astimezone())
+        log(f"领取提醒第 {count}/{total} 次{'已发送' if ok else '未发送（通知渠道不可用或开关关闭）'}：《{rem.get('title') or '?'}》")
+        sent += 1
+        changed = True
+    prune_reminders(state, now_ts)
+    if changed:
+        state.save()
+    return sent
+
+
+def daily_status_check(cfg, state, log, now=None):
+    """每天下午（默认 18:00）检查当前免费游戏是否已领取，并安排最后一天/仅一天场次的提醒。"""
+    now = now or now_local()
+    now_ts = now.timestamp()
+    started = time.time()
+    hhmm = cfg.daily_check_time()
+    label = f"{hhmm[0]:02d}:{hhmm[1]:02d}" if hhmm else "每日"
+    log(f"===== 开始每日 {label} 领取状态检查 =====")
+    try:
+        payload = fetch_free_games(cfg)
+    except Exception as exc:  # noqa: BLE001
+        log(f"每日状态检查：获取 Epic 免费游戏列表失败: {exc}", "ERROR")
+        state.data["daily_check"] = {"time": iso_local(now), "ok": False, "error": str(exc)}
+        state.save()
+        return {"ok": False, "error": str(exc)}
+    games = parse_free_games(payload, now)
+    remember_offers(state, games, now)
+    current, upcoming = games["current"], games["upcoming"]
+    state.data["last_offers"] = {"time": iso_local(now), "current": current, "upcoming": upcoming}
+    library = load_library(cfg)
+    login_state = (state.data.get("login") or {}).get("state") or ""
+    library_synced = False
+    try:
+        probe = probe_browser(cfg, log, want_library=True, force_library=True)
+        login = probe.get("login") or {}
+        if login.get("state"):
+            login_state = login.get("state") or login_state
+            state.data["login"] = login
+        raw = probe.get("library") or {}
+        if raw.get("ok") and not raw.get("skipped"):
+            library = save_library_snapshot(
+                cfg, raw.get("items") or [], pages=raw.get("pages") or 0, now_ts=now_ts,
+                login_state=login_state, truncated=bool(raw.get("truncated")),
+                next_page_token=raw.get("next_page_token") or "",
+            )
+            library_synced = True
+        elif raw and raw.get("ok") is False and not raw.get("skipped"):
+            record_library_error(cfg, raw.get("error") or "读取 Epic 订单历史失败")
+    except Exception as exc:  # noqa: BLE001
+        log(f"每日状态检查：探测 Epic 登录态/账号库失败（继续用本地记录核对）: {exc}", "WARN")
+    marked = apply_library_to_state(state, library, current, now)
+    checked = []
+    for g in current:
+        done = state.is_done(g)
+        checked.append({
+            "offer_id": g.get("offer_id"),
+            "title": g.get("title"),
+            "status": "done" if done else "unclaimed",
+            "end": g.get("end") or "",
+            "one_day": bool(game_is_one_day(g)),
+            "last_day": bool(game_is_last_day(g, now_ts)),
+        })
+        if done:
+            cancel_reminder(state, g.get("offer_id"), g.get("end"))
+            clear_verification_block(state, g.get("offer_id"), g.get("end"))
+    handle_reminders_for_games(cfg, state, current, now_ts, log, include_last_day=True)
+    reminders_sent = process_due_reminders(cfg, state, log, now_ts)
+    state.data["daily_check"] = {
+        "time": iso_local(now),
+        "ok": True,
+        "login_state": login_state,
+        "library_synced": library_synced,
+        "marked": [g.get("title") for g in marked],
+        "current": checked,
+        "reminders_sent": reminders_sent,
+        "duration_s": round(time.time() - started, 1),
+    }
+    state.save()
+    done_n = sum(1 for c in checked if c["status"] == "done")
+    log(
+        f"每日状态检查完成：当前免费 {len(current)} 个，已领取 {done_n} 个，未领取 {len(current) - done_n} 个"
+        + (f"，已在库核对 {len(marked)} 个" if marked else "")
+        + (f"，本次发出提醒 {reminders_sent} 条" if reminders_sent else "")
+    )
+    return {"ok": True, "current": checked, "reminders_sent": reminders_sent}
+
+
+def maybe_run_daily_check(cfg, state, log, now=None):
+    """到每日状态检查时间就运行一次 daily_status_check；返回是否执行。"""
+    hhmm = cfg.daily_check_time()
+    if not hhmm:
+        return False
+    now = now or now_local()
+    now_ts = now.timestamp()
+    sig = f"{hhmm[0]:02d}:{hhmm[1]:02d}"
+    changed = False
+    if state.data.get("daily_check_sig") != sig or not state.data.get("next_daily_check_ts"):
+        state.data["daily_check_sig"] = sig
+        today_dt = now.replace(hour=hhmm[0], minute=hhmm[1], second=0, microsecond=0)
+        state.data["next_daily_check_ts"] = today_dt.timestamp() if today_dt <= now else compute_next_scheduled(now, [hhmm])
+        state.data["next_daily_check_at"] = iso_local(datetime.fromtimestamp(state.data["next_daily_check_ts"]).astimezone())
+        changed = True
+    next_ts = float(state.data.get("next_daily_check_ts") or 0)
+    if not next_ts or now_ts < next_ts:
+        if changed:
+            state.save()
+        return False
+    next_ts2 = compute_next_scheduled(now, [hhmm])
+    state.data["next_daily_check_ts"] = next_ts2
+    state.data["next_daily_check_at"] = iso_local(datetime.fromtimestamp(next_ts2).astimezone()) if next_ts2 else ""
+    state.save()
+    daily_status_check(cfg, state, log, now)
+    return True
+
+
+# ---------------------------------------------------------------------------
 # 单次运行
 # ---------------------------------------------------------------------------
 def run_once(cfg, state, log, dry_run=False, check_only=False, trigger=""):
@@ -3410,7 +3802,13 @@ def run_once(cfg, state, log, dry_run=False, check_only=False, trigger=""):
         log(f"初始化运行轨迹失败（继续执行）: {exc}", "WARN")
         journal = None
     try:
-        return _run_once_inner(cfg, state, log, dry_run=dry_run, check_only=check_only, journal=journal)
+        rc = _run_once_inner(cfg, state, log, dry_run=dry_run, check_only=check_only, journal=journal, trigger=trigger)
+        try:
+            if not check_only and not dry_run and (state.data.get("last_run") or {}).get("status") != "api_error":
+                sync_reminders_after_run(cfg, state, log)
+        except Exception as exc:  # noqa: BLE001
+            log(f"同步未领取提醒失败（忽略并继续）: {exc}", "WARN")
+        return rc
     finally:
         if journal is not None:
             if not journal.finished:
@@ -3424,7 +3822,7 @@ def run_once(cfg, state, log, dry_run=False, check_only=False, trigger=""):
                     pass
 
 
-def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=None):
+def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=None, trigger=""):
     started = time.time()
     now = now_local()
     log_hint = os.path.join(cfg.data_dir, "logs")
@@ -3487,8 +3885,30 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
 
     results = [] if check_only else [make_result(g, "already_owned", "已在 Epic 库中", "Epic 账号订单历史确认已拥有") for g in cache_marked]
     failures = []
+    blocked_games = []
+    aborted_verification = False
+    if not check_only and trigger not in ("run_now", "cli"):
+        prune_verification_blocks(state)
+        blocked_games = [g for g in pending if is_verification_blocked(state, g)]
+        if blocked_games:
+            log("上次遇到安全验证，已暂停自动领取: " + "、".join(g["title"] for g in blocked_games)
+                + "（每天 18:00 检查是否已领取；可手动「立即领取」重试或在飞牛 Chrome 手动领取）")
+            if journal:
+                journal.step("verification_blocked", "上次遇到安全验证，已暂停自动领取: " + "、".join(g["title"] for g in blocked_games), level="warn")
+            pending = [g for g in pending if not is_verification_blocked(state, g)]
 
     if not pending:
+        if blocked_games:
+            state.data["last_run"] = {
+                "time": iso_local(now), "status": "verification_blocked", "results": results,
+                "blocked": [g.get("title") for g in blocked_games],
+                "duration_s": round(time.time() - started, 1),
+            }
+            state.data["next_retry_ts"] = 0
+            state.save()
+            if journal:
+                journal.finish("verification_blocked", summary={"current": len(current), "blocked": len(blocked_games)})
+            return 0
         log("当前免费游戏均已完成，本次无需打开浏览器")
         state.data["last_run"] = {"time": iso_local(now), "status": "all_done", "results": results, "duration_s": round(time.time() - started, 1)}
         state.data["next_retry_ts"] = 0
@@ -3560,6 +3980,8 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
             failures = []
             for g in pending:
                 f = dict(make_result(g, "failed", reason, hint))
+                if login_state == "security_check":
+                    f["failure_kind"] = "verification_required"
                 if dbg.get("screenshot"):
                     f["debug_screenshot"] = dbg["screenshot"]
                 if dbg.get("text"):
@@ -3601,10 +4023,24 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
                 log(sync_msg)
                 if journal:
                     journal.step("library_sync", sync_msg)
-                pending = [g for g in current if not state.is_done(g)]
+                pending = [g for g in current if not state.is_done(g) and not (trigger not in ("run_now", "cli") and is_verification_blocked(state, g))]
                 done_already = [g for g in current if state.is_done(g)]
+                blocked_games = [g for g in current if not state.is_done(g) and trigger not in ("run_now", "cli") and is_verification_blocked(state, g)]
                 state.save()
                 if not pending:
+                    if blocked_games:
+                        log("上次遇到安全验证，已暂停自动领取: " + "、".join(g["title"] for g in blocked_games))
+                        state.data["last_run"] = {
+                            "time": iso_local(now), "status": "verification_blocked",
+                            "results": [{k: r.get(k) for k in ("offer_id", "title", "status", "reason", "detail")} for r in results],
+                            "blocked": [g.get("title") for g in blocked_games],
+                            "duration_s": round(time.time() - started, 1),
+                        }
+                        state.data["next_retry_ts"] = 0
+                        state.save()
+                        if journal:
+                            journal.finish("verification_blocked", summary={"current": len(current), "blocked": len(blocked_games)})
+                        return 0
                     log("Epic 账号库确认当前免费游戏均已在库，本次无需领取")
                     state.data["last_run"] = {
                         "time": iso_local(now), "status": "all_done",
@@ -3650,8 +4086,25 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
                     cfg, g, title=g.get("title") or "",
                     source="app_claim" if res.get("status") == "claimed" else "checkout_already_owned",
                 )
+            if res.get("status") in ("claimed", "already_owned", "unavailable_region"):
+                clear_verification_block(state, g.get("offer_id"), g.get("end"))
+                cancel_reminder(state, g.get("offer_id"), g.get("end"))
             if res["status"] == "failed":
                 failures.append(res)
+                if res.get("failure_kind") == "verification_required":
+                    aborted_verification = True
+                    # 安全验证是会话级阻断：本轮所有待领取游戏一并暂停自动尝试，之后每天 18:00 检查是否领取
+                    for pg in pending:
+                        mark_verification_blocked(state, {
+                            "offer_id": pg.get("offer_id"), "title": pg.get("title"),
+                            "promo_end": pg.get("end"), "end_epoch": game_promo_end_ts(pg),
+                            "reason": "遇到安全验证，已中断本次领取",
+                        })
+                    log("遇到安全验证，已中断本次领取（不再继续尝试其余游戏；之后每天 18:00 检查是否领取，有效期最后一天 18:00 起提醒）", "WARN")
+                    if journal:
+                        journal.step("verification_abort", "遇到安全验证，已中断本次领取；等待每天 18:00 状态检查与到期提醒", page=page, screenshot=True, level="warn")
+                    state.save()
+                    break
             state.save()
     except Exception as exc:  # noqa: BLE001
         log(f"领取流程异常: {exc}\n{traceback.format_exc()}", "ERROR")
@@ -3675,7 +4128,7 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
             page.close()
         cdp_close_tab(tab.get("id") if tab else None, log)
 
-    _finish_run(cfg, state, log, started, results, failures, "ok")
+    _finish_run(cfg, state, log, started, results, failures, "verification_required" if aborted_verification else "ok")
     if journal:
         journal.finish("failed" if failures else "ok", summary={
             "current": len(current),
@@ -3687,25 +4140,38 @@ def _run_once_inner(cfg, state, log, dry_run=False, check_only=False, journal=No
 
 def _finish_run(cfg, state, log, started, results, failures, status, alert=None):
     now_ts = time.time()
+    verify_failures = [r for r in failures if r.get("failure_kind") == "verification_required"]
+    login_failures = [r for r in failures if r.get("failure_kind") == "login_lost"]
+    other_failures = [r for r in failures if r.get("failure_kind") not in ("verification_required", "login_lost")]
+    for r in verify_failures:
+        mark_verification_blocked(state, r)
+    for r in results:
+        if r.get("status") in ("claimed", "already_owned", "unavailable_region"):
+            cancel_reminder(state, r.get("offer_id"), r.get("promo_end"))
+            clear_verification_block(state, r.get("offer_id"), r.get("promo_end"))
     pending_retry = [r for r in results if r["status"] not in ("claimed", "already_owned", "unavailable_region", "dry_run")]
     state.data["last_run"] = {
         "time": iso_local(),
         "status": status,
         "results": [{k: r.get(k) for k in ("offer_id", "title", "status", "reason", "detail")} for r in results],
         "failures": len(failures),
+        "verification_blocked": [r.get("title") for r in verify_failures],
         "duration_s": round(now_ts - started, 1),
     }
-    state.data["next_retry_ts"] = (now_ts + max(5, cfg.int("RETRY_COOLDOWN_MIN", 180)) * 60) if (pending_retry or failures) else 0
+    if verify_failures:
+        # 遇到安全验证：中断自动重试，之后每天 DAILY_CHECK_TIME 检查是否领取；最后一天/仅一天场次发送提醒
+        state.data["next_retry_ts"] = 0
+        log("遇到安全验证：已中断自动领取与失败重试；之后每天 " + (cfg.get("DAILY_CHECK_TIME") or "18:00")
+            + " 检查一次是否领取，有效期最后一天/仅一天场次会提醒")
+    else:
+        state.data["next_retry_ts"] = (now_ts + max(5, cfg.int("RETRY_COOLDOWN_MIN", 180)) * 60) if (pending_retry or failures) else 0
+    log_hint = os.path.join(cfg.data_dir, "logs")
     if alert is not None:
         # 登录丢失 / 无法访问：按事件分类发往统一渠道与（可选）特殊渠道
         key = alert.get("kind") or alert.get("login_state") or status
         deliver_notification(cfg, state, alert, log, cooldown_key=str(key))
     else:
         # 领取阶段遇到人机验证 / 登录跳转：走「登录丢失」事件，同时命中统一渠道与特殊渠道（Webhook Hub 现有告警路由）
-        verify_failures = [r for r in failures if r.get("failure_kind") == "verification_required"]
-        login_failures = [r for r in failures if r.get("failure_kind") == "login_lost"]
-        other_failures = [r for r in failures if r.get("failure_kind") not in ("verification_required", "login_lost")]
-        log_hint = os.path.join(cfg.data_dir, "logs")
         if other_failures:
             notify_failures(cfg, state, other_failures, {"log_hint": log_hint}, log)
         if verify_failures:
@@ -3770,6 +4236,14 @@ def daemon_loop(cfg, log, runner=None):
     state = State.load(state_path)
     run_times = cfg.run_times()
     log("每日计划时间: " + (", ".join(f"{h:02d}:{m:02d}" for h, m in run_times) if run_times else "（未配置）"))
+    hhmm = cfg.daily_check_time()
+    log(
+        "每日领取状态检查: "
+        + (f"{hhmm[0]:02d}:{hhmm[1]:02d}" if hhmm else "已关闭")
+        + "；未领取提醒: "
+        + (f"开启（每 {max(1, cfg.int('REMINDER_INTERVAL_MIN', 60))} 分钟一次，共 {max(1, cfg.int('REMINDER_COUNT', 3))} 次）"
+           if cfg.bool("REMINDER_ENABLED") else "关闭")
+    )
 
     # 首次启动（从未运行过）→ 延迟一小会儿后立即试跑一次，方便安装后马上看到结果/告警
     if not state.data.get("last_run"):
@@ -3802,6 +4276,19 @@ def daemon_loop(cfg, log, runner=None):
                 maybe_send_heartbeat(cfg, state, log, runner)
             except Exception as exc:  # noqa: BLE001
                 log(f"发送心跳异常（忽略并继续）: {exc}", "WARN")
+            # 每日状态检查（默认 18:00：检查是否已领取 + 最后一天/仅一天场次提醒）
+            try:
+                maybe_run_daily_check(cfg, state, log)
+                state = State.load(state_path)
+            except Exception as exc:  # noqa: BLE001
+                log(f"每日领取状态检查异常（忽略并继续）: {exc}", "WARN")
+            # 未领取到期提醒：到期后按 REMINDER_INTERVAL_MIN 逐次发送（默认最多 3 次）
+            try:
+                state = State.load(state_path)
+                process_due_reminders(cfg, state, log)
+                state = State.load(state_path)
+            except Exception as exc:  # noqa: BLE001
+                log(f"发送领取提醒异常（忽略并继续）: {exc}", "WARN")
             # Epic 历史赠送目录定时更新（多镜像回退；全部失败时保留本地目录并发无法访问通知）
             try:
                 maybe_update_giveaway_catalog(cfg, state, log)
@@ -3837,6 +4324,11 @@ def daemon_loop(cfg, log, runner=None):
                 finally:
                     runner.running = False
                 state = State.load(state_path)
+                try:
+                    process_due_reminders(cfg, state, log)
+                    state = State.load(state_path)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"领取后发送提醒异常（忽略并继续）: {exc}", "WARN")
                 if isinstance(state.data.get("last_run"), dict):
                     state.data["last_run"]["trigger"] = trigger.get("type")
                     state.data["last_run"]["trigger_text"] = reason_cn

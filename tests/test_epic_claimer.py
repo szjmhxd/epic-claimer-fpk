@@ -497,6 +497,194 @@ class DaemonScheduleTests(unittest.TestCase):
         self.assertEqual(epic.compute_next_scheduled(now, []), 0)
 
 
+class ReminderAndDailyCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = epic.Config()
+        self.cfg.data_dir = self.tmp.name
+        self.cfg["WEBHOOK_URL"] = "http://127.0.0.1:1/hook/epic-claimer/tok"
+        self.cfg["NOTIFY_COOLDOWN_HOURS"] = "12"
+        self.cfg["REMINDER_ENABLED"] = "1"
+        self.cfg["REMINDER_COUNT"] = "3"
+        self.cfg["REMINDER_INTERVAL_MIN"] = "60"
+        self.cfg["DAILY_CHECK_TIME"] = "18:00"
+        self.state = epic.State(os.path.join(self.tmp.name, "state.json"))
+        self.payloads = []
+        self._orig_post = epic.post_webhook
+
+        def fake_post(cfg, payload, log, **kwargs):
+            self.payloads.append(payload)
+            return True
+
+        epic.post_webhook = fake_post
+        self.log = epic.Logger(None, echo=False)
+
+    def tearDown(self):
+        epic.post_webhook = self._orig_post
+        self.tmp.cleanup()
+
+    def _game(self, offer_id, title, start, end):
+        return {
+            "offer_id": offer_id, "id": offer_id, "namespace": "ns-test", "title": title,
+            "slug": title.lower().replace(" ", "-"),
+            "start": iso_utc(start), "end": iso_utc(end), "end_epoch": end.timestamp(),
+        }
+
+    def test_one_day_game_reminds_immediately_then_hourly_three_times(self):
+        now = datetime(2026, 12, 28, 9, 20, tzinfo=TZ)
+        game = self._game("o-daily", "Daily Game", now - timedelta(minutes=20), now + timedelta(hours=14))
+        self.assertTrue(epic.game_is_one_day(game))
+        epic.handle_reminders_for_games(self.cfg, self.state, [game], now.timestamp(), self.log, include_last_day=False)
+        rem = self.state.data["reminders"][epic._reminder_key("o-daily", game["end"])]
+        self.assertEqual(rem["kind"], "one_day")
+        self.assertEqual(rem["status"], "active")
+        self.assertEqual(rem["count"], 0)
+        # 第 1 次立即发送
+        self.assertEqual(epic.process_due_reminders(self.cfg, self.state, self.log, now.timestamp() + 1), 1)
+        self.assertEqual(len(self.payloads), 1)
+        p = self.payloads[0]
+        self.assertEqual(p["event"], "claim_failed")
+        self.assertEqual(p["kind"], "expiry_reminder")
+        self.assertEqual(p["reminder_count"], 1)
+        self.assertEqual(p["reminder_total"], 3)
+        self.assertIn("第 1/3 次", p["message"])
+        self.assertIn("仅限今日", p["message"])
+        self.assertEqual(self.state.data["reminders"][rem["key"]]["next_ts"], now.timestamp() + 1 + 3600)
+        # 未到 1 小时不提醒
+        self.assertEqual(epic.process_due_reminders(self.cfg, self.state, self.log, now.timestamp() + 30 * 60), 0)
+        # 每小时一次，共 3 次后停止
+        self.assertEqual(epic.process_due_reminders(self.cfg, self.state, self.log, now.timestamp() + 1 + 3600), 1)
+        self.assertEqual(epic.process_due_reminders(self.cfg, self.state, self.log, now.timestamp() + 1 + 7200), 1)
+        self.assertEqual(epic.process_due_reminders(self.cfg, self.state, self.log, now.timestamp() + 1 + 10800), 0)
+        self.assertEqual([x["reminder_count"] for x in self.payloads], [1, 2, 3])
+        self.assertEqual(self.state.data["reminders"][rem["key"]]["status"], "done")
+        self.assertEqual(self.state.data["reminders"][rem["key"]]["count"], 3)
+        rec = [r for r in self.state.data["notifications"] if r.get("kind") == "expiry_reminder"]
+        self.assertEqual(len(rec), 3)
+
+    def test_claimed_game_cancels_pending_reminder(self):
+        now = datetime(2026, 12, 28, 9, 20, tzinfo=TZ)
+        game = self._game("o-daily", "Daily Game", now - timedelta(minutes=20), now + timedelta(hours=14))
+        epic.handle_reminders_for_games(self.cfg, self.state, [game], now.timestamp(), self.log)
+        key = epic._reminder_key("o-daily", game["end"])
+        self.assertEqual(self.state.data["reminders"][key]["status"], "active")
+        self.state.record(game, epic.make_result(game, "claimed", "", ""), now)
+        epic.handle_reminders_for_games(self.cfg, self.state, [game], now.timestamp() + 10, self.log)
+        self.assertEqual(self.state.data["reminders"][key]["status"], "cancelled")
+        # 已领取后即使到期也不发提醒
+        self.assertEqual(epic.process_due_reminders(self.cfg, self.state, self.log, now.timestamp() + 20), 0)
+        self.assertEqual(self.payloads, [])
+
+    def test_daily_check_last_day_sends_at_6pm_then_hourly_three_times(self):
+        now = datetime(2026, 12, 28, 18, 0, tzinfo=TZ)
+        last_day = self._game("o-week", "Week Game", now - timedelta(days=6), now + timedelta(hours=3))
+        self.assertFalse(epic.game_is_one_day(last_day))
+        self.assertTrue(epic.game_is_last_day(last_day, now.timestamp()))
+        probe = {"login": {"state": "logged_in"}, "library": {"ok": False, "skipped": True}, "browser": "Chrome"}
+        with mock.patch.object(epic, "fetch_free_games", return_value={"data": {}}), \
+             mock.patch.object(epic, "parse_free_games", return_value={"current": [last_day], "upcoming": []}), \
+             mock.patch.object(epic, "remember_offers", return_value=None), \
+             mock.patch.object(epic, "load_library", return_value={}), \
+             mock.patch.object(epic, "apply_library_to_state", return_value=[]), \
+             mock.patch.object(epic, "probe_browser", return_value=probe):
+            res = epic.daily_status_check(self.cfg, self.state, self.log, now)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(self.payloads), 1)
+        self.assertEqual(self.payloads[0]["kind"], "expiry_reminder")
+        self.assertEqual(self.payloads[0]["reminder_count"], 1)
+        self.assertIn("今天是最后一天", self.payloads[0]["message"])
+        self.assertIn("第 1/3 次", self.payloads[0]["message"])
+        self.assertEqual(epic.process_due_reminders(self.cfg, self.state, self.log, now.timestamp() + 3600), 1)
+        self.assertEqual(epic.process_due_reminders(self.cfg, self.state, self.log, now.timestamp() + 7200), 1)
+        self.assertEqual(epic.process_due_reminders(self.cfg, self.state, self.log, now.timestamp() + 10800), 0)
+        self.assertEqual([x["reminder_count"] for x in self.payloads], [1, 2, 3])
+        self.assertEqual(self.state.data["daily_check"]["current"][0]["status"], "unclaimed")
+
+    def test_daily_check_not_last_day_no_reminder_and_claimed_cancels(self):
+        now = datetime(2026, 12, 27, 18, 0, tzinfo=TZ)
+        not_last = self._game("o-later", "Later Game", now - timedelta(days=1), now + timedelta(days=2))
+        self.assertFalse(epic.game_is_last_day(not_last, now.timestamp()))
+        claimed = self._game("o-claimed", "Claimed Game", now - timedelta(days=1), now + timedelta(hours=3))
+        # 先给 claimed 建一条活跃提醒，日常检查发现已领取后应取消
+        epic.ensure_reminder(self.cfg, self.state, claimed, (now - timedelta(hours=1)).timestamp(), "last_day", self.log)
+        key = epic._reminder_key("o-claimed", claimed["end"])
+        self.assertEqual(self.state.data["reminders"][key]["status"], "active")
+        self.state.record(claimed, epic.make_result(claimed, "claimed", "", ""), now)
+        probe = {"login": {"state": "logged_in"}, "library": {"ok": False, "skipped": True}, "browser": "Chrome"}
+        with mock.patch.object(epic, "fetch_free_games", return_value={"data": {}}), \
+             mock.patch.object(epic, "parse_free_games", return_value={"current": [not_last, claimed], "upcoming": []}), \
+             mock.patch.object(epic, "remember_offers", return_value=None), \
+             mock.patch.object(epic, "load_library", return_value={}), \
+             mock.patch.object(epic, "apply_library_to_state", return_value=[]), \
+             mock.patch.object(epic, "probe_browser", return_value=probe):
+            res = epic.daily_status_check(self.cfg, self.state, self.log, now)
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.payloads, [])
+        self.assertNotIn(epic._reminder_key("o-later", not_last["end"]), self.state.data["reminders"])
+        self.assertEqual(self.state.data["reminders"][key]["status"], "cancelled")
+
+    def test_daily_check_schedule_runs_once_at_configured_time(self):
+        now = datetime(2026, 12, 28, 17, 59, tzinfo=TZ)
+        self.assertFalse(epic.maybe_run_daily_check(self.cfg, self.state, self.log, now))
+        next_ts = self.state.data["next_daily_check_ts"]
+        self.assertEqual(datetime.fromtimestamp(next_ts, TZ).strftime("%Y-%m-%d %H:%M"), "2026-12-28 18:00")
+        with mock.patch.object(epic, "daily_status_check", return_value={"ok": True}) as m:
+            due = datetime(2026, 12, 28, 18, 0, 5, tzinfo=TZ)
+            self.assertTrue(epic.maybe_run_daily_check(self.cfg, self.state, self.log, due))
+            m.assert_called_once()
+            self.assertEqual(datetime.fromtimestamp(self.state.data["next_daily_check_ts"], TZ).strftime("%Y-%m-%d %H:%M"), "2026-12-29 18:00")
+            self.assertFalse(epic.maybe_run_daily_check(self.cfg, self.state, self.log, due + timedelta(seconds=5)))
+            m.assert_called_once()
+        # 关闭状态检查（空字符串）
+        self.cfg["DAILY_CHECK_TIME"] = ""
+        self.assertFalse(epic.maybe_run_daily_check(self.cfg, self.state, self.log, due + timedelta(days=1)))
+
+    def test_verification_failure_blocks_auto_retry_and_records_reason(self):
+        end_dt = epic.now_local() + timedelta(days=1)
+        failure = {
+            "offer_id": "o-cap", "title": "Captcha Game", "status": "failed",
+            "reason": "下单后遇到安全验证 / 人机校验", "detail": "页面弹出 hCaptcha",
+            "failure_kind": "verification_required", "promo_end": iso_utc(end_dt),
+        }
+        epic._finish_run(self.cfg, self.state, self.log, time.time(), [failure], [failure], "verification_required")
+        self.assertEqual(self.state.data["next_retry_ts"], 0)
+        game = {"offer_id": "o-cap", "title": "Captcha Game", "end": failure["promo_end"], "end_epoch": end_dt.timestamp()}
+        self.assertTrue(epic.is_verification_blocked(self.state, game))
+        self.assertEqual(self.state.data["last_run"]["status"], "verification_required")
+        # 手动触发允许重试（不清除阻断），清除后不再阻断
+        epic.clear_verification_block(self.state, "o-cap", failure["promo_end"])
+        self.assertFalse(epic.is_verification_blocked(self.state, game))
+
+    def test_blocked_game_skips_automatic_run_without_opening_browser(self):
+        now = epic.now_local()
+        end_dt = now + timedelta(days=1)
+        game = self._game("o-cap", "Captcha Game", now - timedelta(hours=2), end_dt)
+        epic.mark_verification_blocked(self.state, {"offer_id": "o-cap", "title": "Captcha Game", "promo_end": game["end"], "end_epoch": end_dt.timestamp(), "reason": "需要安全验证"}, now)
+        with mock.patch.object(epic, "fetch_free_games", return_value={"data": {}}), \
+             mock.patch.object(epic, "parse_free_games", return_value={"current": [game], "upcoming": []}), \
+             mock.patch.object(epic, "load_library", return_value={}), \
+             mock.patch.object(epic, "apply_library_to_state", return_value=[]), \
+             mock.patch.object(epic, "cdp_version") as cdp:
+            rc = epic.run_once(self.cfg, self.state, self.log, trigger="scheduled")
+        self.assertEqual(rc, 0)
+        cdp.assert_not_called()
+        self.assertEqual(self.state.data["last_run"]["status"], "verification_blocked")
+        self.assertEqual(self.state.data["next_retry_ts"], 0)
+
+    def test_reminder_config_defaults_and_manual_override(self):
+        cfg = epic.Config()
+        self.assertEqual(cfg.daily_check_time(), (18, 0))
+        self.assertEqual(epic.DEFAULTS["REMINDER_ENABLED"], "1")
+        self.assertEqual(epic.DEFAULTS["REMINDER_COUNT"], "3")
+        self.assertEqual(epic.DEFAULTS["REMINDER_INTERVAL_MIN"], "60")
+        cfg["DAILY_CHECK_TIME"] = "7:5"
+        self.assertEqual(cfg.daily_check_time(), (7, 5))
+        cfg["DAILY_CHECK_TIME"] = ""
+        self.assertIsNone(cfg.daily_check_time())
+        cfg["DAILY_CHECK_TIME"] = "25:00"
+        self.assertIsNone(cfg.daily_check_time())
+
+
 class DebugDumpTests(unittest.TestCase):
     class FakePage:
         def __init__(self, payload=b"\x89PNG\r\n\x1a\nfake"):

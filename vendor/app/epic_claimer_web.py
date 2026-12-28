@@ -120,6 +120,20 @@ def normalize_run_times(value):
     return ",".join(out)
 
 
+def normalize_daily_check_time(value):
+    """每日状态检查时间：空字符串表示关闭；否则规范成 HH:MM；非法抛 ValueError。"""
+    s = str(value or "").strip().replace("：", ":")
+    if not s:
+        return ""
+    bits = s.split(":")
+    if len(bits) != 2 or not bits[0].isdigit() or not bits[1].isdigit():
+        raise ValueError(f"时间格式应为 HH:MM（24 小时制），无法识别「{s}」")
+    hh, mm = int(bits[0]), int(bits[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError(f"时间超出范围：「{s}」")
+    return f"{hh:02d}:{mm:02d}"
+
+
 def upcoming_runs(epic, now_dt, run_times, count=5):
     """列出接下来 count 次计划运行（epoch 列表，升序）。"""
     out = []
@@ -294,6 +308,10 @@ class WebContext:
         special = (cfg.get("WEBHOOK_SPECIAL_URL") or "").strip()
         return {
             "run_times": [f"{h:02d}:{m:02d}" for h, m in cfg.run_times()],
+            "daily_check_time": (lambda t: f"{t[0]:02d}:{t[1]:02d}" if t else "")(cfg.daily_check_time()),
+            "reminder_enabled": cfg.bool("REMINDER_ENABLED"),
+            "reminder_count": cfg.int("REMINDER_COUNT", 3),
+            "reminder_interval_min": cfg.int("REMINDER_INTERVAL_MIN", 60),
             "retry_cooldown_min": cfg.int("RETRY_COOLDOWN_MIN", 180),
             "notify_cooldown_hours": cfg.int("NOTIFY_COOLDOWN_HOURS", 12),
             "notify_success": cfg.bool("NOTIFY_SUCCESS"),
@@ -411,12 +429,33 @@ class WebContext:
             # 守护进程未运行或刚修改设置：按计划时间推算展示
             nxt = upcoming[0] if upcoming else 0
         retry = float(state.data.get("next_retry_ts") or 0)
+        hhmm = self.cfg.daily_check_time()
+        daily_ts = float(state.data.get("next_daily_check_ts") or 0)
+        if hhmm and (not daily_ts or daily_ts < now_ts - 1):
+            daily_ts = epic.compute_next_scheduled(now_dt, [hhmm])
+        if not hhmm:
+            daily_ts = 0
+        active_reminders = []
+        for rem in (state.data.get("reminders") or {}).values():
+            if rem.get("status") == "active":
+                active_reminders.append({
+                    "title": rem.get("title") or "",
+                    "count": int(rem.get("count") or 0),
+                    "total": max(1, self.cfg.int("REMINDER_COUNT", 3)),
+                    "next_at": rem.get("next_at") or "",
+                    "next_ts": rem.get("next_ts") or 0,
+                    "end": rem.get("end") or "",
+                    "kind": rem.get("kind") or "",
+                })
         return {
             "next_run_at": nxt or None,
             "next_run_iso": _iso(nxt) if nxt else "",
             "upcoming_runs": [{"epoch": ts, "iso": _iso(ts)} for ts in upcoming],
             "next_retry_at": retry if retry > now_ts else None,
             "next_retry_iso": _iso(retry) if retry > now_ts else "",
+            "next_daily_check_at": daily_ts or None,
+            "next_daily_check_iso": _iso(daily_ts) if daily_ts else "",
+            "active_reminders": active_reminders,
         }
 
     # ---- 接口实现 ----
@@ -763,7 +802,7 @@ class WebContext:
         events = [
             {"event": "claim_success", "label": "领取成功", "desc": "成功领到新游戏时通知",
              "enabled": view["notify_success"], "special": False},
-            {"event": "claim_failed", "label": "领取失败", "desc": "下单失败 / 找不到按钮 / 超时 / 脚本异常等",
+            {"event": "claim_failed", "label": "领取失败", "desc": "下单失败 / 找不到按钮 / 超时 / 脚本异常等；未领取到期提醒也通过此事件发送（kind=expiry_reminder）",
              "enabled": view["notify_failure"], "special": False},
             {"event": "login_lost", "label": "登录丢失", "desc": "Epic 未登录或被安全验证拦截，需要重新登录",
              "enabled": view["notify_login_lost"], "special": view["webhook_special_configured"] and view["notify_special_login_lost"]},
@@ -962,6 +1001,11 @@ class WebContext:
                 updates["RUN_TIMES"] = normalize_run_times(payload.get("run_times"))
             except ValueError as exc:
                 errors["run_times"] = str(exc)
+        if "daily_check_time" in payload:
+            try:
+                updates["DAILY_CHECK_TIME"] = normalize_daily_check_time(payload.get("daily_check_time"))
+            except ValueError as exc:
+                errors["daily_check_time"] = str(exc)
 
         def int_field(field, env_key, lo, hi, label):
             if field not in payload:
@@ -976,6 +1020,8 @@ class WebContext:
                 errors[field] = f"{label}应为 {lo}–{hi} 的整数"
 
         int_field("retry_cooldown_min", "RETRY_COOLDOWN_MIN", 5, 10080, "失败重试间隔（分钟）")
+        int_field("reminder_count", "REMINDER_COUNT", 1, 12, "提醒次数")
+        int_field("reminder_interval_min", "REMINDER_INTERVAL_MIN", 5, 1440, "提醒间隔（分钟）")
         int_field("notify_cooldown_hours", "NOTIFY_COOLDOWN_HOURS", 0, 720, "通知冷却（小时）")
         int_field("heartbeat_interval_min", "HEARTBEAT_INTERVAL_MIN", 1, 1440, "心跳间隔（分钟）")
         int_field("claim_timeout", "CLAIM_TIMEOUT", 20, 600, "下单等待超时（秒）")
@@ -993,6 +1039,7 @@ class WebContext:
             ("notify_special_login_lost", "NOTIFY_SPECIAL_LOGIN_LOST", "登录丢失特殊渠道"),
             ("notify_special_unreachable", "NOTIFY_SPECIAL_UNREACHABLE", "无法访问特殊渠道"),
             ("heartbeat_enabled", "HEARTBEAT_ENABLED", "心跳"),
+            ("reminder_enabled", "REMINDER_ENABLED", "未领取提醒"),
             ("dry_run", "DRY_RUN", "试运行模式"),
         )
         for field, env_key, label in bool_fields:

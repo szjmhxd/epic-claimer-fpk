@@ -55,7 +55,7 @@
 - **幂等**：本地 `state.json` 记录每个 offer 的领取状态与场次结束时间，已领过的自动跳过；同一 offer 新一期免费活动会重新尝试。
 - **进入页面自动探测登录与账号库核对**：打开管理界面后自动检测飞牛 Chrome 浏览器 CDP 与 Epic 登录态，结果写入 `state.json` 并在免费页顶部展示；未登录 / 被安全验证 / 浏览器不可达时给出对应指引。登录正常后（或点「刷新账号库」）在已登录的 Epic 账号页同源读取**订单历史**（按 `nextPageToken` 翻页，最多 300 页 / 120 秒；未读完会标「未读完」并提示），同时记录每笔订单的**实际入库时间**（`createdAtMillis`）；核对时除精确 offerId / namespace 外，还会通过内置赠送目录的别名 offerId 与归一化标题兜底（免费活动 offerId 与订单里的游戏本体 offerId 往往不同，例如神秘游戏 Monument Valley 3 / DEATHLOOP），命中库缓存的游戏直接标为「已在库」并跳过结算页，首页与历史免费记录也会把旧的「领取失败 / 已错过」纠偏为「已在库」；结果写入 `library.json` 缓存（`LIBRARY_CACHE_HOURS` 默认 6 小时，0 = 每次刷新），期限内复用缓存减少探测；领取成功 / 已在库时增量更新缓存。
 - **Epic 赠送历史与游戏库价值**：1.10.0 起由守护进程在运行时定时更新：默认每 24 小时（`GIVEAWAY_UPDATE_HOURS`，`0` = 仅手动）依次尝试 `https://v4.gh-proxy.org/`、`https://gh-proxy.com/`、`https://cdn.jsdelivr.net/` 与 `https://raw.githubusercontent.com/` 四个公开来源获取 `epic_free_games.json`，与现有目录合并（保留已有原价、合并日期与别名、不丢弃旧游戏）并最多为 20 款缺价游戏补查 Epic 美区原价，原子写入 `<数据目录>/epic-giveaways.json`；全部来源失败时保留本地现有目录、60 分钟后重试，并按 `unreachable` 事件发送通知（同时尝试特殊渠道）；历史页显示同步状态并支持手动「立即更新」。随 fpk 打包的内置 `vendor/app/data/epic-giveaways.json` 作为离线兜底快照，由 `scripts/build-giveaway-catalog.py` 合并 `josephmate/EpicFreeGamesList` 赠送记录与 Epic Games Launcher GraphQL 美区原价生成（当前 653 款、597 款有原价）；「历史 → 在库中」按实际入库时间倒序并合并同款重复订单，支持搜索与按来源筛选，显示每款游戏美区原价；「历史 → Epic 送过」逐款标记是否已领取、入库时间与价格，支持搜索、领取状态筛选与按赠送日期 / 原价 / 名称排序；顶部价值卡汇总「已领取免费游戏估值」与「历史赠送总价值」。原价与赠送清单均为公开数据参考，未收录原价的游戏不计入估值。
-- **结算页安全验证识别与告警**：结算页点击后若弹出 hCaptcha / Cloudflare Turnstile / reCAPTCHA 等跨域 iframe 人机验证，会立刻记为「下单后遇到安全验证 / 人机校验」（被安全验证拦截）并保存失败截图，不再误报等待订单超时或重复点击；1.10.0 起领取或登录阶段遇到安全验证 / 验证码 / 登录跳转时，会立即按 `login_lost` 事件发送「Epic 安全验证拦截」通知（同时尝试特殊渠道，含冷却），提示去飞牛「Chrome 浏览器」打开 `store.epicgames.com` 手动完成验证后重试；人机验证需手动完成一次，本应用不会尝试自动破解验证码。
+- **结算页安全验证识别与告警**：结算页点击后若弹出 hCaptcha / Cloudflare Turnstile / reCAPTCHA 等跨域 iframe 人机验证，会立刻记为「下单后遇到安全验证 / 人机校验」（被安全验证拦截）并保存失败截图，不再误报等待订单超时或重复点击；1.10.0 起领取或登录阶段遇到安全验证 / 验证码时，会立即发 `login_lost` 事件「Epic 安全验证拦截」通知（统一 + 特殊渠道，含冷却）。**1.11.0 起遇到验证码会直接中断本次领取**（不再继续尝试其余游戏，并暂停这些游戏的自动领取/失败重试，手动点「立即领取」仍可重试）；之后每天 **18:00**（`DAILY_CHECK_TIME`）检查一次当前免费游戏是否已领取（拉取免费列表 + 探测账号库/本地记录），已领取自动解除阻断并取消提醒。**未领取到期提醒**：有效期最后一天 18:00 发送第 1 次提醒；像现在这种有效期只有一天的限免，检测到未领取后立即发送第 1 次；之后每 60 分钟一次、共 3 次（`REMINDER_INTERVAL_MIN` / `REMINDER_COUNT`），领取成功/已入库自动停止，消息带「第 X/3 次」。提醒复用 `claim_failed` 事件（`kind=expiry_reminder`），可直接命中 Webhook Hub 现有「Epic 领取结果通知」路由。人机验证需在飞牛「Chrome 浏览器」打开 `store.epicgames.com` 手动完成，本应用不会尝试自动破解验证码。
 - **失败与事件可观测**：失败原因分类（浏览器 CDP 不可达 / 未登录 / 被安全验证拦截 / 结算页未找到下单按钮 / 验证码 / 下单超时 / 接口失败 / 脚本异常），失败时把页面**文本快照 + PNG 截图**落到 `debug/`（`*-login.png` / `*-security.png` / `*-fail.png` / `*-exception.png`），界面「通知」页可直接预览与下载，同时把结构化消息发给 Webhook Hub。
 - **运行轨迹与逐步截图**：每次运行（定时 / 手动 / CLI）生成 `journal/<run_id>/journal.json` + 步骤 PNG，记录做了什么、点击坐标与按钮文案、当时页面 URL / 标题 / 文本摘要、截图与失败级别；独立「日志」页可实时查看、切换最近 20 次运行并下载 JSON，Agent API 也可实时轮询。默认按 30 天 / 最多 30 次清理、每次最多 40 张截图。运行日志默认每 24 小时或单文件超过 2MB 自动切割到 `logs/archive/` 并保留最近 14 份，可在日志页手动「立即切割」或下载历史归档。
 - **Agent API（可选，临时高权限 Key）**：在设置页生成 `epk_…` 临时 Key（有效期 1–1440 分钟，默认 60；只存 SHA-256，明文只显示一次，可随时吊销），仅存在有效 Key 时监听 `AGENT_API_HOST:AGENT_API_PORT`（默认 `0.0.0.0:8640`，已避开 32768–60999 临时端口段），吊销最后一个 Key 后立即停止监听；支持读取状态 / 概览 / 运行轨迹与截图 / 日志 / 失败快照 / 脱敏配置 / 通知，以及触发立即领取、测试通知、心跳。管理界面自身仍只走飞牛统一网关 Unix Socket。
@@ -67,7 +67,7 @@
   - `heartbeat`：守护进程定时心跳（默认每 5 分钟评估一次），供 Webhook Hub 心跳任务做失联监测。
 - **统一渠道 + 特殊渠道**：`WEBHOOK_URL` 接收所有已开启事件；`WEBHOOK_SPECIAL_URL` 只接收 `login_lost` / `unreachable`（可分别开关 `NOTIFY_SPECIAL_*`），适合把「登录丢失」或「领取器失联」单独推到即时提醒渠道。每个事件都有统一开关与冷却（默认 12 小时），测试通知绕过开关与冷却并保留事件类型供 Webhook Hub 路由。
 - **Webhook Hub 配套脚本**：内置 `scripts/setup_webhook_hub.py` 用 Agent API 一次创建会话 `epic-claimer`（可选 `--special-session epic-claimer-alert`）与三条任务：「Epic 领取结果通知」「Epic 登录丢失与无法访问提醒」「Epic 领取器心跳监测」（`notify_when=unmatched`，参考 `clawhunt_vm` 的失联监测）；通知渠道（邮箱 / PushPlus / ntfy 等由 Webhook Hub 侧配置）参考 `bettergi` 任务的字段，见 [docs/webhookhub.md](docs/webhookhub.md)。
-- **计划 + 重试**：默认每天 `09:20`、`21:20` 检查；若当前有免费游戏尚未领到，会按 `RETRY_COOLDOWN_MIN`（默认 180 分钟）自动重试；安装后首次启动会立即自检一次。
+- **计划 + 重试**：默认每天 `09:20`、`21:20` 检查；若当前有免费游戏尚未领到，会按 `RETRY_COOLDOWN_MIN`（默认 180 分钟）自动重试；遇到安全验证会中断并停止自动重试，改为每天 18:00 状态检查与到期提醒；安装后首次启动会立即自检一次。
 - 配置文件：`/var/apps/epic-claimer/var/epic-claimer.env`；界面「设置」页可直接在线修改并立即生效，手动编辑后重启应用生效。
 
 ## ⚠️ 代码参考声明（Code Credits）
@@ -121,7 +121,7 @@ epic-claimer-fpk/
 
 **安装步骤**
 
-1. 把 `dist/epic-claimer_1.10.0_all.fpk` 拷到 NAS。
+1. 把 `dist/epic-claimer_1.11.0_all.fpk` 拷到 NAS。
 2. fnOS 应用中心 → 手动安装 → 选择该 fpk（从 1.0.0 升级会保留配置与状态；升级向导里会尽量保留原有数据）。
 3. 装完自动启动，桌面会出现 **Epic 免费游戏** 图标（点开即图形界面），并在约 15 秒后进行首次自检：正常会直接领取当前免费游戏；若未登录 / CDP 不通，会按失败原因发 Webhook 通知（未配置 `WEBHOOK_URL` 时只写本地日志）。
 
@@ -151,6 +151,10 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | `WEBHOOK_URL` | 空 | **统一渠道**：Webhook Hub 会话的静态接收 URL（含 Token）；留空则只写日志。由 `scripts/setup_webhook_hub.py` 生成 |
 | `WEBHOOK_SPECIAL_URL` | 空 | **特殊渠道**：只用于 `login_lost` / `unreachable` 的第二个接收 URL（通常指向独立会话 `epic-claimer-alert`）；可留空 |
 | `RUN_TIMES` | `09:20,21:20` | 每天定时检查时刻（本地时间，逗号分隔） |
+| `DAILY_CHECK_TIME` | `18:00` | 每天领取状态检查时刻（本地时间 HH:MM；留空 = 关闭）：遇到安全验证中断后按此时间核对是否已领取，并在有效期最后一天触发提醒 |
+| `REMINDER_ENABLED` | `1` | 未领取到期提醒开关（复用 `claim_failed` 事件发送，`kind=expiry_reminder`） |
+| `REMINDER_COUNT` | `3` | 每场限免最多提醒次数（1–12） |
+| `REMINDER_INTERVAL_MIN` | `60` | 多次提醒间隔（分钟，5–1440）；第 1 次在最后一天 18:00 或仅一天场次检测到未领取时立即发送，之后按此间隔重复 |
 | `RETRY_COOLDOWN_MIN` | `180` | 有游戏失败 / 未登录时的重试间隔（分钟） |
 | `LIBRARY_CACHE_HOURS` | `6` | Epic 账号库（订单历史）缓存有效小时数；期限内复用 `library.json`，不重复探测；`0` = 每次运行都刷新 |
 | `GIVEAWAY_UPDATE_HOURS` | `24` | Epic 历史赠送目录自动更新周期（小时，0–168；`0` = 关闭定时更新，仍可在历史页手动更新）；全部来源失败时保留本地目录、60 分钟后重试并按「无法访问」通知 |
@@ -186,7 +190,7 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | event | 触发条件 | 是否可发特殊渠道 | 消息示例（`message`） |
 | --- | --- | --- | --- |
 | `claim_success` | 本轮有新领取成功 | 否 | `Epic 免费游戏领取成功：Sea of Stars…` |
-| `claim_failed` | 领取流程失败（结算页找不到按钮 / 验证码 / 下单超时等） | 否 | `Epic 免费游戏领取失败：Sea of Stars（结算页未找到下单按钮）…` |
+| `claim_failed` | 领取流程失败（结算页找不到按钮 / 验证码 / 下单超时等）；**未领取到期提醒也复用此事件**（`kind=expiry_reminder`，消息含「第 X/3 次」） | 否 | `Epic 免费游戏领取失败：Sea of Stars（结算页未找到下单按钮）…` / `Epic 领取提醒（第 1/3 次）：《Sea of Stars》尚未领取…` |
 | `login_lost` | 未登录 / 登录态失效 / 被安全验证拦截 | 是（`NOTIFY_SPECIAL_LOGIN_LOST`） | `Epic 登录丢失：… 请在 Chrome 浏览器里重新登录 Epic 账号` |
 | `unreachable` | Epic 免费列表接口失败 / Chrome 浏览器 CDP 不可达 | 是（`NOTIFY_SPECIAL_UNREACHABLE`） | `Epic 领取器无法访问：Chrome 浏览器 CDP 不可达…` |
 | `heartbeat` | 守护进程定时心跳（默认每 5 分钟评估） | 否 | `Epic 领取器心跳：运行正常…`（供 Webhook Hub 心跳任务做 `unmatched` 失联监测） |
@@ -312,7 +316,7 @@ curl -H "Authorization: Bearer $KEY" -X POST $BASE/api/agent/actions/login-check
 | --- | --- |
 | `Chrome 浏览器 CDP 不可达` | `fygo-browser` 没运行 / 未安装 / CDP 网关端口变了。打开一次「Chrome 浏览器」应用，或检查 `CDP_BASE` |
 | `未登录 Epic 账号` / `登录态失效（被跳转到登录页）` | 在「Chrome 浏览器」里重新登录 epicgames.com；如果登录验证一直过不去，用下面「从 Ego / Chrome 导入 Epic 登录态」 |
-| `被安全验证拦截` / `下单后遇到安全验证 / 人机校验` / `下单后出现验证码` | Epic / Cloudflare / hCaptcha 风控。1.10.0 起会立即按 `login_lost` 发送「Epic 安全验证拦截」通知；请在飞牛 Chrome 里打开 `store.epicgames.com` 手动完成验证后点「立即领取」重试，必要时按 Epic 官方建议关代理/VPN、清 Cookie 或用无痕窗口 |
+| `被安全验证拦截` / `下单后遇到安全验证 / 人机校验` / `下单后出现验证码` | Epic / Cloudflare / hCaptcha 风控。1.11.0 起会立即中断本次领取、暂停自动重试并按 `login_lost` 发送「Epic 安全验证拦截」通知；之后每天 18:00 检查是否已领取，有效期最后一天 18:00 起/仅一天有效期检测后每小时提醒一次共 3 次。请在飞牛 Chrome 里打开 `store.epicgames.com` 手动完成验证并领取，或点「立即领取」手动重试；必要时按 Epic 官方建议关代理/VPN、清 Cookie 或用无痕窗口 |
 | `结算页未找到下单/获取按钮` / `结算页下单按钮不可点击` | Epic 结算页改版、被拦截，或页面加载超时。1.4.1 起会先勾选同意条款复选框、支持 Shadow DOM 与常见付款按钮 class，等待按钮可用后再点击；失败时 `/var/apps/epic-claimer/var/debug/*-fail.txt` 末尾含 `--- diagnose ---`（可见控件与按钮 disabled 状态），配合 `*-fail.png` 截图可快速定位，提 Issue 时请附上（去掉个人信息） |
 | `等待订单结果超时` | 点了下单但 75 秒内没看到成功/失败文案；看 debug 快照或手动到 Epic 订单页确认 |
 | `免费游戏列表接口请求失败` | 访问 `store-site-backend-static-ipv4.ak.epicgames.com` 失败（网络 / DNS / 代理） |

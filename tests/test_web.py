@@ -261,11 +261,18 @@ class WebTests(BaseWebTest):
         self.assertEqual(code, 200)
         self.assertEqual(data["run_times_text"], "09:20,21:20")
         self.assertEqual(data["run_times"], ["09:20", "21:20"])
+        self.assertEqual(data["daily_check_time"], "18:00")
+        self.assertTrue(data["reminder_enabled"])
+        self.assertEqual(data["reminder_count"], 3)
+        self.assertEqual(data["reminder_interval_min"], 60)
         self.assertTrue(data["env_file"].endswith("epic-claimer.env"))
 
         code, data = self.post_json("/api/settings", {"run_times": "25:99"})
         self.assertEqual(code, 400)
         self.assertIn("run_times", data["errors"])
+        code, data = self.post_json("/api/settings", {"daily_check_time": "25:99"})
+        self.assertEqual(code, 400)
+        self.assertIn("daily_check_time", data["errors"])
 
         code, data = self.post_json("/api/settings", {"retry_cooldown_min": 1, "claim_timeout": "abc", "webhook_url": "ftp://x"})
         self.assertEqual(code, 400)
@@ -273,6 +280,8 @@ class WebTests(BaseWebTest):
 
         code, data = self.post_json("/api/settings", {"run_times": "08:05, 22:10,08:05", "retry_cooldown_min": 60, "notify_cooldown_hours": 6,
                                                      "claim_timeout": 90, "page_timeout": 50, "library_cache_hours": 12,
+                                                     "daily_check_time": "18:30", "reminder_enabled": False,
+                                                     "reminder_count": 4, "reminder_interval_min": 30,
                                                      "notify_success": True, "dry_run": True})
         self.assertEqual(code, 200, data)
         self.assertTrue(data["ok"])
@@ -283,6 +292,10 @@ class WebTests(BaseWebTest):
         self.assertEqual(s["claim_timeout"], 90)
         self.assertEqual(s["page_timeout"], 50)
         self.assertEqual(s["library_cache_hours"], 12)
+        self.assertEqual(s["daily_check_time"], "18:30")
+        self.assertFalse(s["reminder_enabled"])
+        self.assertEqual(s["reminder_count"], 4)
+        self.assertEqual(s["reminder_interval_min"], 30)
         self.assertTrue(s["notify_success"])
         self.assertTrue(s["dry_run"])
         self.assertTrue(self.runner.wake.is_set())
@@ -290,6 +303,10 @@ class WebTests(BaseWebTest):
             text = fh.read()
         self.assertIn("# 测试配置", text)  # 注释保留
         self.assertIn("RUN_TIMES=08:05,22:10", text)
+        self.assertIn("DAILY_CHECK_TIME=18:30", text)
+        self.assertIn("REMINDER_ENABLED=0", text)
+        self.assertIn("REMINDER_COUNT=4", text)
+        self.assertIn("REMINDER_INTERVAL_MIN=30", text)
         self.assertIn("NOTIFY_SUCCESS=1", text)
         self.assertIn("LIBRARY_CACHE_HOURS=12", text)
         self.assertIn("DRY_RUN=1", text)
@@ -644,6 +661,16 @@ class WebTests(BaseWebTest):
 
 
 class HelperTests(unittest.TestCase):
+    def test_normalize_daily_check_time(self):
+        f = epic_claimer_web.normalize_daily_check_time
+        self.assertEqual(f("18:00"), "18:00")
+        self.assertEqual(f("7:5"), "07:05")
+        self.assertEqual(f(""), "")
+        self.assertEqual(f("  "), "")
+        for bad in ("25:00", "18:99", "abc", "18", "18:00:00"):
+            with self.assertRaises(ValueError):
+                f(bad)
+
     def test_normalize_run_times(self):
         f = epic_claimer_web.normalize_run_times
         self.assertEqual(f("9:5, 21:20，08:00"), "08:00,09:05,21:20")
