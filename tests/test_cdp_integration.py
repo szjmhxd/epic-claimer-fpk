@@ -439,6 +439,10 @@ class CdpIntegrationTests(unittest.TestCase):
         self.assertIn("hCaptcha", entry["detail"])
         self.assertLess(elapsed, 35, f"识别到人机验证后应立即结束，不应等 CLAIM_TIMEOUT（实际 {elapsed:.1f}s）")
         self.assertEqual(self.site.purchase_hits, 1)
+        # 安全验证拦截要作为 login_lost 告警发出（命中 Webhook Hub 现有「登录丢失与无法访问提醒」路由）
+        self.assertEqual([p.get("event") for p in self.site.webhook_payloads], ["login_lost"])
+        self.assertEqual(self.site.webhook_payloads[0].get("login_state"), "security_check")
+        self.assertIn("安全验证", self.site.webhook_payloads[0].get("message", ""))
 
     def test_6_import_cookies_injects_into_chrome(self):
         # 真实 Chrome：import_cookies 把导出的 Epic Cookie 写入浏览器 Cookie 存储（verify=False 不访问外网）

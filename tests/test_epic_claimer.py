@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -410,6 +411,34 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(records[-1]["channel"], "特殊")
         self.assertEqual(records[-1]["event"], "login_lost")
 
+    def test_verification_failure_routes_to_login_lost_alert(self):
+        # 领取阶段撞到 hCaptcha / 安全验证：走 login_lost 事件（统一 + 特殊渠道），而不是只发普通 claim_failed
+        self.cfg["WEBHOOK_SPECIAL_URL"] = "http://127.0.0.1:1/hook/epic-claimer-alert/tok"
+        failures = [{
+            "offer_id": "o-captcha", "title": "Captcha Game", "status": "failed",
+            "reason": "下单后遇到安全验证 / 人机校验", "detail": "页面弹出 hCaptcha 等人机验证",
+            "failure_kind": "verification_required",
+        }]
+        epic._finish_run(self.cfg, self.state, self.log, time.time(), failures, failures, "ok")
+        # 统一渠道 + 特殊渠道各收到一条 login_lost
+        self.assertEqual(len(self.payloads), 2)
+        for p in self.payloads:
+            self.assertEqual(p["event"], "login_lost")
+            self.assertEqual(p["login_state"], "security_check")
+            self.assertIn("安全验证", p["message"])
+            self.assertEqual(p["pending"], ["Captcha Game"])
+        self.assertEqual([c["channel"] for c in self.calls], ["统一", "特殊"])
+        self.assertEqual(self.state.data["last_run"]["failures"], 1)
+
+    def test_generic_failure_still_uses_claim_failed(self):
+        failures = [{
+            "offer_id": "o-timeout", "title": "Timeout Game", "status": "failed",
+            "reason": "等待订单结果超时", "detail": "最后页面: x",
+        }]
+        epic._finish_run(self.cfg, self.state, self.log, time.time(), failures, failures, "ok")
+        self.assertEqual(len(self.payloads), 1)
+        self.assertEqual(self.payloads[0]["event"], "claim_failed")
+
     def test_event_switches_control_unified_and_special(self):
         self.cfg["WEBHOOK_SPECIAL_URL"] = "http://127.0.0.1:1/hook/epic-claimer-alert/tok"
         self.cfg["NOTIFY_FAILURE"] = "0"
@@ -530,6 +559,144 @@ class DebugDumpTests(unittest.TestCase):
             left = sorted(n for n in os.listdir(tmp) if n.endswith(".txt"))
             self.assertEqual(left, ["f4.txt", "f5.txt"])
             self.assertTrue(os.path.exists(os.path.join(tmp, "ignore.log")))
+
+
+class GiveawayCatalogUpdateTests(unittest.TestCase):
+    """运行时赠送目录更新：镜像回退、增量合并保留原价、全失败保留本地并通知。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = epic.Config()
+        self.cfg.data_dir = self.tmp.name
+        self.cfg["WEBHOOK_URL"] = "http://127.0.0.1:1/hook/epic-claimer/tok"
+        self.cfg["NOTIFY_COOLDOWN_HOURS"] = "12"
+        self.cfg["GIVEAWAY_UPDATE_HOURS"] = "24"
+        self.cfg["GIVEAWAY_UPDATE_RETRY_MIN"] = "60"
+        self.state = epic.State(os.path.join(self.tmp.name, "state.json"))
+        self.log = epic.Logger(None, echo=False)
+        self.payloads = []
+        self._orig_post = epic.post_webhook
+        self._orig_runtime = dict(epic._GIVEAWAY_CATALOG_RUNTIME)
+        self._orig_min = epic.GIVEAWAY_MIN_UPSTREAM_GAMES
+        self._orig_resolve = epic._resolve_giveaway_price
+        self._orig_cache = dict(epic._GIVEAWAY_PRICE_CACHE)
+        self._orig_catalog_cache = dict(epic._GIVEAWAY_CATALOG_CACHE)
+
+        def fake_post(cfg, payload, log, **kwargs):
+            self.payloads.append(payload)
+            return True
+
+        epic.post_webhook = fake_post
+        epic.GIVEAWAY_MIN_UPSTREAM_GAMES = 2
+        epic._GIVEAWAY_PRICE_CACHE.clear()
+        epic._resolve_giveaway_price = lambda title, timeout=10: (
+            (3, 2999, "price-new", "ns-new", title) if "New" in str(title) else None
+        )
+        # 预置一个运行时目录：已有游戏带原价，便于验证合并时原价不会丢失
+        os.makedirs(self.cfg.data_dir, exist_ok=True)
+        with open(epic.giveaway_runtime_path(self.cfg.data_dir), "w", encoding="utf-8") as fh:
+            json.dump({
+                "version": 1, "updated_at": "2026-12-20", "currency": "USD",
+                "games": [{
+                    "key": "old game", "title": "Old Game", "titles": ["Old Game"],
+                    "latest_date": "2026-12-17", "first_date": "2026-12-17", "dates": ["2026-12-17"],
+                    "count": 1, "link": "", "epic_ids": ["old-id"], "price": 3999,
+                    "currency": "USD", "price_id": "price-old", "price_namespace": "ns-old",
+                }],
+            }, fh)
+        epic.set_giveaway_catalog_runtime_path(self.cfg.data_dir)
+
+    def tearDown(self):
+        epic.post_webhook = self._orig_post
+        epic.GIVEAWAY_MIN_UPSTREAM_GAMES = self._orig_min
+        epic._resolve_giveaway_price = self._orig_resolve
+        epic._GIVEAWAY_PRICE_CACHE.clear()
+        epic._GIVEAWAY_PRICE_CACHE.update(self._orig_cache)
+        epic._GIVEAWAY_CATALOG_RUNTIME.clear()
+        epic._GIVEAWAY_CATALOG_RUNTIME.update(self._orig_runtime)
+        epic._GIVEAWAY_CATALOG_CACHE.clear()
+        epic._GIVEAWAY_CATALOG_CACHE.update(self._orig_catalog_cache)
+        self.tmp.cleanup()
+
+    def _raw_upstream(self):
+        return [
+            {"gameTitle": "Old Game", "platform": "pc", "freeDate": "2026-12-24", "epicId": "old-promo"},
+            {"gameTitle": "Brand New Game", "platform": "pc", "freeDate": "2026-12-31", "epicId": "new-promo"},
+            {"gameTitle": "Console Only", "platform": "xbox", "freeDate": "2026-12-31", "epicId": "xbox-1"},
+        ]
+
+    def test_mirror_fallback_merges_catalog_and_keeps_prices(self):
+        calls = []
+
+        def fake_http(url, data=None, headers=None, timeout=12):
+            calls.append(url)
+            if url == epic.GIVEAWAY_HISTORY_URLS[0]:
+                raise RuntimeError("mirror timeout")
+            return self._raw_upstream()
+
+        with mock.patch.object(epic, "_giveaway_http_json", side_effect=fake_http):
+            res = epic.refresh_giveaway_catalog(self.cfg, self.log, state=self.state, now_ts=2000000000.0)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(calls[0], epic.GIVEAWAY_HISTORY_URLS[0])
+        self.assertEqual(calls[1], epic.GIVEAWAY_HISTORY_URLS[1])
+        self.assertEqual(res["source"], epic.GIVEAWAY_HISTORY_URLS[1])
+        self.assertEqual(res["count"], 2)
+        self.assertEqual(res["added"], 1)
+        self.assertEqual(res["priced_new"], 1)
+        catalog = epic.get_giveaway_catalog()
+        old = next(g for g in catalog["games"] if g["title"] == "Old Game")
+        new = next(g for g in catalog["games"] if g["title"] == "Brand New Game")
+        self.assertEqual(old["price"], 3999)
+        self.assertEqual(new["price"], 2999)
+        self.assertEqual(new["price_id"], "price-new")
+        self.assertEqual(new["latest_date"], "2026-12-31")
+        self.assertNotIn("Console Only", [g["title"] for g in catalog["games"]])
+        sync = res["sync"]
+        self.assertEqual(sync["last_count"], 2)
+        self.assertTrue(sync["last_success_at"])
+        self.assertEqual(sync["last_error"], "")
+        self.assertTrue(sync["runtime_file"])
+        self.assertGreater(sync["next_check_ts"], 2000000000.0)
+        self.assertEqual(self.payloads, [])
+
+    def test_all_sources_fail_keeps_local_catalog_and_notifies_once(self):
+        calls = []
+
+        def fake_http(url, data=None, headers=None, timeout=12):
+            calls.append(url)
+            raise RuntimeError("network down")
+
+        with mock.patch.object(epic, "_giveaway_http_json", side_effect=fake_http):
+            res = epic.refresh_giveaway_catalog(self.cfg, self.log, state=self.state, now_ts=time.time())
+            self.assertFalse(res["ok"])
+            self.assertEqual(len(calls), len(epic.GIVEAWAY_HISTORY_URLS))
+            self.assertTrue(res["notified"])
+            self.assertEqual(res["kept_count"], 1)
+            catalog = epic.get_giveaway_catalog()
+            self.assertEqual([g["title"] for g in catalog["games"]], ["Old Game"])
+            self.assertEqual(len(self.payloads), 1)
+            p = self.payloads[0]
+            self.assertEqual(p["event"], "unreachable")
+            self.assertEqual(p["kind"], "giveaway_catalog")
+            self.assertEqual(p["kept_count"], 1)
+            self.assertIn("历史赠送目录更新失败", p["message"])
+            sync = res["sync"]
+            self.assertEqual(sync["consecutive_failures"], 1)
+            self.assertTrue(sync["last_error"])
+            self.assertGreater(sync["next_check_ts"], time.time())
+            # 冷却期内再次全失败：仍保留本地目录，但不重复推送同一条告警
+            res2 = epic.refresh_giveaway_catalog(self.cfg, self.log, state=self.state, now_ts=time.time())
+            self.assertFalse(res2["ok"])
+            self.assertFalse(res2["notified"])
+            self.assertEqual(len(self.payloads), 1)
+            self.assertEqual(res2["sync"]["consecutive_failures"], 2)
+
+    def test_schedule_skips_when_not_due_or_disabled(self):
+        self.cfg["GIVEAWAY_UPDATE_HOURS"] = "0"
+        self.assertIsNone(epic.maybe_update_giveaway_catalog(self.cfg, self.state, self.log))
+        self.cfg["GIVEAWAY_UPDATE_HOURS"] = "24"
+        self.state.data["giveaway_catalog"] = {"next_check_ts": time.time() + 3600}
+        self.assertIsNone(epic.maybe_update_giveaway_catalog(self.cfg, self.state, self.log))
 
 
 class ImportCookiesTests(unittest.TestCase):

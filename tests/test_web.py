@@ -1235,6 +1235,37 @@ class LibraryWebTests(unittest.TestCase):
         self.assertFalse(next(x for x in res["items"] if x["title"] == "DEATHLOOP")["owned"])
         self.assertEqual(res["items"][0]["title"], "Monument Valley 3")
 
+    def test_history_giveaways_exposes_sync_and_manual_refresh(self):
+        catalog = self._write_catalog([
+            {"title": "Monument Valley 3", "titles": ["Monument Valley 3"], "key": "monument valley 3",
+             "epic_ids": ["promo-mv3"], "price_id": "base-mv3", "price": 1499, "currency": "USD",
+             "latest_date": "2026-12-24", "first_date": "2026-12-24", "count": 1},
+            {"title": "DEATHLOOP", "titles": ["DEATHLOOP"], "key": "deathloop",
+             "epic_ids": ["promo-dl"], "price_id": "base-dl", "price": 5999, "currency": "USD",
+             "latest_date": "2025-06-05", "first_date": "2025-06-05", "count": 1},
+        ])
+        with mock.patch.object(epic, "get_giveaway_catalog", return_value=catalog):
+            hist = self.ctx.api_history_giveaways()
+            self.assertIn("sync", hist)
+            self.assertEqual(hist["sync"]["interval_hours"], 24)
+            self.assertFalse(hist["sync"]["runtime_file"])
+            ok_res = {"ok": True, "count": 2, "priced_count": 2, "added": 1, "source": "mirror",
+                      "sync": {"last_success_at": "2026-12-28T12:00:00+08:00", "last_count": 2}}
+            with mock.patch.object(epic, "refresh_giveaway_catalog", return_value=ok_res) as rf:
+                code, payload = self.ctx.api_giveaway_catalog_refresh()
+            self.assertEqual(code, 200, payload)
+            self.assertTrue(payload["ok"])
+            self.assertIn("赠送目录已更新", payload["message"])
+            self.assertEqual(payload["history"]["total"], 2)
+            rf.assert_called_once()
+            fail_res = {"ok": False, "errors": ["a: down"], "kept_count": 2, "notified": True, "sync": {}}
+            with mock.patch.object(epic, "refresh_giveaway_catalog", return_value=fail_res):
+                code2, payload2 = self.ctx.api_giveaway_catalog_refresh()
+            self.assertEqual(code2, 502, payload2)
+            self.assertFalse(payload2["ok"])
+            self.assertIn("已继续使用本地现有目录", payload2["message"])
+            self.assertIn("已发送「无法访问」通知", payload2["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

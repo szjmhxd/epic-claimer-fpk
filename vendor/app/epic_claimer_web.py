@@ -231,6 +231,10 @@ class WebContext:
         self.live_cache = {"ts": 0.0, "current": [], "upcoming": [], "error": "", "ok": False}
         self.agent_store = None
         self.agent_server = None
+        try:
+            epic.set_giveaway_catalog_runtime_path(cfg.data_dir)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---- 数据读取 ----
     def load_state(self):
@@ -309,6 +313,7 @@ class WebContext:
             "webhook_special_masked": self.epic.mask_secret(special),
             "cdp_base": self.epic.cdp_base(),
             "library_cache_hours": max(0, cfg.int("LIBRARY_CACHE_HOURS", 6)),
+            "giveaway_update_hours": max(0, cfg.int("GIVEAWAY_UPDATE_HOURS", 24)),
             "log_rotate_hours": max(1, cfg.int("LOG_ROTATE_HOURS", 24)),
             "log_keep_files": max(1, cfg.int("LOG_KEEP_FILES", 14)),
             "journal_retention_days": max(0, cfg.int("JOURNAL_RETENTION_DAYS", 30)),
@@ -722,8 +727,27 @@ class WebContext:
                 "updated_at": catalog.get("updated_at") or "",
             },
             "library": self.library_view(state, library),
+            "sync": epic.giveaway_sync_view(self.cfg, state),
             "items": items,
         }
+
+    def api_giveaway_catalog_refresh(self):
+        """手动立即更新 Epic 历史赠送目录；全部来源失败时保留本地目录并返回 502。"""
+        state = self.load_state()
+        res = self.epic.refresh_giveaway_catalog(
+            self.cfg, self.log, state=state, notify=True, force=True, trigger="manual",
+        )
+        history = self.api_history_giveaways()
+        if res.get("ok"):
+            msg = f"赠送目录已更新：{res.get('count')} 款（带原价 {res.get('priced_count')} 款，本次新增 {res.get('added')} 款）"
+            return 200, {"ok": True, "message": msg, "result": res, "sync": history.get("sync"), "history": history}
+        kept = res.get("kept_count") or 0
+        msg = f"赠送目录更新失败，已继续使用本地现有目录（{kept} 款）"
+        if res.get("notified"):
+            msg += "；已发送「无法访问」通知"
+        else:
+            msg += "；未发送通知（请检查通知开关或 Webhook 配置）"
+        return 502, {"ok": False, "message": msg, "result": res, "sync": history.get("sync"), "history": history}
 
     def api_notifications(self):
         state = self.load_state()
@@ -743,7 +767,7 @@ class WebContext:
              "enabled": view["notify_failure"], "special": False},
             {"event": "login_lost", "label": "登录丢失", "desc": "Epic 未登录或被安全验证拦截，需要重新登录",
              "enabled": view["notify_login_lost"], "special": view["webhook_special_configured"] and view["notify_special_login_lost"]},
-            {"event": "unreachable", "label": "无法访问", "desc": "Epic 免费列表接口请求失败或 Chrome CDP 不可达",
+            {"event": "unreachable", "label": "无法访问", "desc": "Epic 免费列表接口请求失败、历史赠送目录全部来源同步失败或 Chrome CDP 不可达",
              "enabled": view["notify_unreachable"], "special": view["webhook_special_configured"] and view["notify_special_unreachable"]},
         ]
         return {
@@ -957,6 +981,7 @@ class WebContext:
         int_field("claim_timeout", "CLAIM_TIMEOUT", 20, 600, "下单等待超时（秒）")
         int_field("page_timeout", "PAGE_TIMEOUT", 10, 300, "页面加载超时（秒）")
         int_field("library_cache_hours", "LIBRARY_CACHE_HOURS", 0, 168, "账号库缓存时长（小时）")
+        int_field("giveaway_update_hours", "GIVEAWAY_UPDATE_HOURS", 0, 168, "赠送目录更新周期（小时）")
         int_field("log_rotate_hours", "LOG_ROTATE_HOURS", 1, 168, "日志切割周期（小时）")
         int_field("log_keep_files", "LOG_KEEP_FILES", 1, 100, "日志归档保留份数")
         int_field("journal_retention_days", "JOURNAL_RETENTION_DAYS", 0, 365, "步骤轨迹保留天数")
@@ -1368,6 +1393,9 @@ def make_handler(ctx):
                         return self._json(code, payload)
                     if path == "/api/logs/rotate":
                         code, payload = ctx.api_log_rotate()
+                        return self._json(code, payload)
+                    if path == "/api/history/giveaways/refresh":
+                        code, payload = ctx.api_giveaway_catalog_refresh()
                         return self._json(code, payload)
                     if path == "/api/agent-keys/revoke":
                         code, payload = ctx.api_agent_key_revoke(body)

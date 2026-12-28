@@ -41,7 +41,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -407,6 +407,7 @@ DEFAULTS = {
     "CLAIM_TIMEOUT": "75",                   # 点击下单后等待订单结果的秒数
     "PAGE_TIMEOUT": "45",                    # 打开页面 / 等待按钮出现的秒数
     "LIBRARY_CACHE_HOURS": "6",              # Epic 账号库（订单历史）缓存小时数；期间直接查缓存，减少重复探测；0 = 每次刷新
+    "GIVEAWAY_UPDATE_HOURS": "24",           # Epic 历史赠送目录自动更新周期（小时）；0 = 关闭（仍可在历史页手动更新）
     "LOG_ROTATE_HOURS": "24",                # 运行日志定时切割周期（小时）；到周期后归档到 logs/archive/
     "LOG_KEEP_FILES": "14",                  # 日志归档最多保留份数
     "JOURNAL_RETENTION_DAYS": "30",          # 每一步截图轨迹按天保留（同时最多 30 次）
@@ -1185,7 +1186,26 @@ LIBRARY_LOCK = threading.RLock()
 # Epic 每周赠送历史 / 美区原价快照（由 scripts/build-giveaway-catalog.py 生成）
 # ---------------------------------------------------------------------------
 GIVEAWAY_CATALOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "epic-giveaways.json")
+GIVEAWAY_RUNTIME_FILE_NAME = "epic-giveaways.json"
+# 运行时更新后的赠送目录放在数据目录，避免修改只读的应用包；不存在时自动回退到内置离线快照
+_GIVEAWAY_CATALOG_RUNTIME = {"path": ""}
 _GIVEAWAY_CATALOG_CACHE = {"path": "", "mtime": 0.0, "data": None}
+# 赠送记录上游镜像（按顺序回退）：gh-proxy 优先，jsDelivr CDN 次之，最后直连 GitHub
+GIVEAWAY_HISTORY_URLS = (
+    "https://v4.gh-proxy.org/https://raw.githubusercontent.com/josephmate/EpicFreeGamesList/main/epic_free_games.json",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/josephmate/EpicFreeGamesList/main/epic_free_games.json",
+    "https://cdn.jsdelivr.net/gh/josephmate/EpicFreeGamesList@main/epic_free_games.json",
+    "https://raw.githubusercontent.com/josephmate/EpicFreeGamesList/main/epic_free_games.json",
+)
+GIVEAWAY_GRAPHQL_URL = "https://launcher.store.epicgames.com/graphql"
+GIVEAWAY_SEARCH_QUERY = (
+    "query searchStoreQuery($keywords:String!,$country:String!,$locale:String!){"
+    " Catalog { searchStore(keywords:$keywords,country:$country,locale:$locale){"
+    " elements { title id namespace price(country:$country){ totalPrice { originalPrice discountPrice currencyCode } } }"
+    " } } }"
+)
+GIVEAWAY_MIN_UPSTREAM_GAMES = 20  # 上游有效 PC 记录少于此数视为同步异常，回退下一来源 / 本地目录
+_GIVEAWAY_PRICE_CACHE = {}
 _EDITION_SUFFIXES = (
     "standard edition", "complete edition", "deluxe edition", "definitive edition",
     "ultimate edition", "gold edition", "premium edition", "enhanced edition",
@@ -1225,9 +1245,26 @@ def _empty_catalog():
     }
 
 
+def giveaway_runtime_path(data_dir):
+    """运行时赠送目录路径（数据目录下的 epic-giveaways.json）。"""
+    return os.path.join(data_dir, GIVEAWAY_RUNTIME_FILE_NAME) if data_dir else ""
+
+
+def set_giveaway_catalog_runtime_path(data_dir):
+    """让 get_giveaway_catalog() 优先读取数据目录里的运行时更新目录，不存在时回退内置快照。"""
+    _GIVEAWAY_CATALOG_RUNTIME["path"] = giveaway_runtime_path(data_dir)
+
+
+def current_giveaway_catalog_path():
+    rp = _GIVEAWAY_CATALOG_RUNTIME.get("path")
+    if rp and os.path.isfile(rp):
+        return rp
+    return GIVEAWAY_CATALOG_FILE
+
+
 def get_giveaway_catalog(path=None):
     """加载并缓存赠送历史目录（按文件 mtime 失效）；文件缺失时返回空目录，不影响核心领取。"""
-    path = path or GIVEAWAY_CATALOG_FILE
+    path = path or current_giveaway_catalog_path()
     cache = _GIVEAWAY_CATALOG_CACHE
     try:
         mtime = os.path.getmtime(path)
@@ -2081,6 +2118,7 @@ def claim_one(page, game, cfg, log, dry_run=False, debug_dir=None, journal=None)
         if journal:
             journal.step("result", "结果：failed — 被安全验证拦截（人机验证）", page=page, screenshot=True, snap=snap, level="error", detail="请在飞牛「Chrome 浏览器」里打开 store.epicgames.com 看是否出现 hCaptcha 人机验证并手动完成")
         res = make_result(game, "failed", "被安全验证拦截", "页面出现 hCaptcha 等人机验证，请在 Chrome 浏览器里手动完成一次领取", snap.get("text"))
+        res["failure_kind"] = "verification_required"
         return _attach_debug(res, _dump_debug(debug_dir, game, snap, suffix="-security", page=page, log=log))
     if flags.get("already_owned"):
         if journal:
@@ -2135,6 +2173,13 @@ def claim_one(page, game, cfg, log, dry_run=False, debug_dir=None, journal=None)
                      detail=((snap2 or {}).get("text") or "")[:800] if status == "failed" else (detail or None))
     log(f"  结果: {status} {reason} {('— ' + detail) if detail else ''}")
     res = make_result(game, status, reason, detail, (snap2 or {}).get("text") if status == "failed" else "")
+    if status == "failed":
+        fl2 = page_flags(snap2 or {})
+        if (reason in ("下单后遇到安全验证 / 人机校验", "下单后出现验证码", "被安全验证拦截")
+                or fl2.get("security_check") or fl2.get("captcha")):
+            res["failure_kind"] = "verification_required"
+        elif reason == "登录态失效（被跳转到登录页）" or fl2.get("not_logged_in"):
+            res["failure_kind"] = "login_lost"
     return _attach_debug(res, dbg) if status == "failed" else res
 
 
@@ -2790,6 +2835,366 @@ def build_unreachable_payload(kind, title, detail, pending, run_info, now=None):
     )
 
 
+# ---------------------------------------------------------------------------
+# Epic 历史赠送目录：定时增量更新（多镜像回退 + 原价补全 + 失败通知）
+# ---------------------------------------------------------------------------
+def _giveaway_http_json(url, data=None, headers=None, timeout=12):
+    hdrs = {"User-Agent": f"{APP_NAME}/{APP_VERSION}", "Accept": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = Request(url, data=data, headers=hdrs)
+    with _HTTP_OPENER.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def parse_giveaway_history(raw):
+    """把上游 epic_free_games.json 归一化为按游戏合并的 PC 赠送记录（与打包脚本口径一致）。"""
+    pc = [x for x in (raw or []) if isinstance(x, dict) and str(x.get("platform") or "") in ("", "pc") and x.get("gameTitle")]
+    groups = {}
+    for x in pc:
+        key = normalize_game_title(x["gameTitle"])
+        if not key:
+            continue
+        g = groups.setdefault(key, {"key": key, "titles": [], "dates": [], "links": [], "epic_ids": []})
+        title = str(x["gameTitle"])
+        if title not in g["titles"]:
+            g["titles"].append(title)
+        if x.get("freeDate"):
+            g["dates"].append(str(x["freeDate"]))
+        link = str(x.get("epicStoreLink") or "")
+        if link and link not in g["links"]:
+            g["links"].append(link)
+        eid = str(x.get("epicId") or "")
+        if eid and eid not in g["epic_ids"]:
+            g["epic_ids"].append(eid)
+    games = []
+    for g in groups.values():
+        dates = sorted(g["dates"])
+        title = sorted(g["titles"], key=len)[0] if g["titles"] else g["key"]
+        games.append({
+            "key": g["key"],
+            "title": title,
+            "titles": list(g["titles"]),
+            "latest_date": dates[-1] if dates else "",
+            "first_date": dates[0] if dates else "",
+            "dates": dates[-8:],
+            "count": len(dates),
+            "link": g["links"][0] if g["links"] else "",
+            "epic_ids": g["epic_ids"][-4:],
+        })
+    games.sort(key=lambda x: (x.get("latest_date") or "", (x.get("title") or "").lower()), reverse=True)
+    return games
+
+
+def fetch_giveaway_history(cfg, log):
+    """依次尝试 gh-proxy / jsDelivr / 直连 GitHub；全部失败返回 (None, '', errors)。"""
+    timeout = max(4, cfg.int("GIVEAWAY_UPDATE_TIMEOUT", 12)) if cfg is not None else 12
+    errors = []
+    for url in GIVEAWAY_HISTORY_URLS:
+        host = urlparse(url).netloc or url
+        try:
+            raw = _giveaway_http_json(url, timeout=timeout)
+            games = parse_giveaway_history(raw)
+            if len(games) < GIVEAWAY_MIN_UPSTREAM_GAMES:
+                raise ValueError(f"有效 PC 记录过少（{len(games)} 条）")
+            return games, url, errors
+        except Exception as exc:  # noqa: BLE001
+            msg = f"{host}: {truncate(str(exc), 100)}"
+            errors.append(msg)
+            log(f"赠送目录来源失败（{host}）：{truncate(str(exc), 120)}", "WARN")
+    return None, "", errors
+
+
+def merge_giveaway_games(existing_games, upstream_games):
+    """上游赠送记录与本地目录合并：更新日期/链接，保留已有原价，返回 (games, 新增 key 列表)。"""
+    merged = {}
+    order = []
+    for g in existing_games or []:
+        if not isinstance(g, dict):
+            continue
+        key = str(g.get("key") or normalize_game_title(g.get("title") or ""))
+        if not key:
+            continue
+        item = dict(g)
+        item["key"] = key
+        merged[key] = item
+        order.append(key)
+    added = []
+    for g in upstream_games or []:
+        key = g.get("key") or normalize_game_title(g.get("title") or "")
+        if not key:
+            continue
+        old = merged.get(key)
+        if old is not None:
+            item = dict(old)
+            item.update({k: v for k, v in g.items() if k != "key"})
+            if not item.get("latest_date"):
+                item["latest_date"] = old.get("latest_date") or ""
+            if not item.get("first_date"):
+                item["first_date"] = old.get("first_date") or ""
+            if not item.get("link"):
+                item["link"] = old.get("link") or ""
+            titles = list(old.get("titles") or [])
+            for t in g.get("titles") or []:
+                if t and t not in titles:
+                    titles.append(t)
+            item["titles"] = titles
+            dates = sorted(set(list(old.get("dates") or []) + list(g.get("dates") or [])))
+            item["dates"] = dates[-8:]
+            item["count"] = max(int(old.get("count") or 0), int(g.get("count") or 0), len(dates))
+            eids = list(old.get("epic_ids") or [])
+            for eid in g.get("epic_ids") or []:
+                if eid not in eids:
+                    eids.append(eid)
+            item["epic_ids"] = eids[-4:]
+            for fld in ("price", "currency", "price_id", "price_namespace"):
+                if fld in old:
+                    item[fld] = old[fld]
+            merged[key] = item
+        else:
+            merged[key] = dict(g)
+            order.append(key)
+            added.append(key)
+    games = [merged[k] for k in order if k in merged]
+    games.sort(key=lambda x: (str(x.get("latest_date") or ""), str(x.get("title") or "").lower()), reverse=True)
+    return games, added
+
+
+def _giveaway_search_store(keywords, timeout=10):
+    body = json.dumps({
+        "query": GIVEAWAY_SEARCH_QUERY,
+        "variables": {"keywords": keywords, "country": "US", "locale": "en-US"},
+    }).encode()
+    data = _giveaway_http_json(
+        GIVEAWAY_GRAPHQL_URL, data=body, timeout=timeout,
+        headers={"Content-Type": "application/json", "User-Agent": "EpicGamesLauncher/17.0.0"},
+    )
+    els = (((data or {}).get("data") or {}).get("Catalog") or {}).get("searchStore") or {}
+    return els.get("elements") or []
+
+
+def _giveaway_pick_price(title, elements):
+    target = normalize_game_title(title)
+    base = base_game_title(title)
+    best = None
+    for e in elements or []:
+        if not isinstance(e, dict):
+            continue
+        p = ((e.get("price") or {}).get("totalPrice")) or {}
+        try:
+            orig = int(p.get("originalPrice") or 0)
+        except (TypeError, ValueError):
+            orig = 0
+        if orig <= 0:
+            continue
+        en = normalize_game_title(e.get("title"))
+        eb = base_game_title(e.get("title"))
+        score = 0
+        if en == target:
+            score = 3
+        elif base and en == base:
+            score = 2
+        elif base and eb == base:
+            score = 2
+        elif base and len(base) >= 4 and (en.startswith(base + " ") or base.startswith(en + " ")):
+            score = 1
+        if score and (best is None or (score, orig) > (best[0], best[1])):
+            best = (score, orig, str(e.get("id") or ""), str(e.get("namespace") or ""), str(e.get("title") or ""))
+    return best
+
+
+def _resolve_giveaway_price(title, timeout=10):
+    cache_key = normalize_game_title(title)
+    if cache_key in _GIVEAWAY_PRICE_CACHE:
+        return _GIVEAWAY_PRICE_CACHE[cache_key]
+    hit = None
+    for attempt in range(2):
+        try:
+            hit = _giveaway_pick_price(title, _giveaway_search_store(title, timeout=timeout))
+            base = base_game_title(title)
+            if not hit and base and base != cache_key:
+                hit = _giveaway_pick_price(base, _giveaway_search_store(base, timeout=timeout))
+            break
+        except Exception:  # noqa: BLE001
+            if attempt == 1:
+                hit = None
+            else:
+                time.sleep(0.5)
+    _GIVEAWAY_PRICE_CACHE[cache_key] = hit
+    return hit
+
+
+def giveaway_sync_view(cfg, state):
+    """供 Web / 状态页展示的赠送目录同步信息。"""
+    meta = (state.data.get("giveaway_catalog") or {}) if state is not None else {}
+    hours = max(0, cfg.int("GIVEAWAY_UPDATE_HOURS", 24)) if cfg is not None else 24
+    return {
+        "enabled": hours > 0,
+        "interval_hours": hours,
+        "last_attempt_at": meta.get("last_attempt_at") or "",
+        "last_success_at": meta.get("last_success_at") or "",
+        "last_failure_at": meta.get("last_failure_at") or "",
+        "last_error": meta.get("last_error") or "",
+        "last_source": meta.get("last_source") or "",
+        "last_trigger": meta.get("last_trigger") or "",
+        "last_count": int(meta.get("last_count") or 0),
+        "last_priced_count": int(meta.get("last_priced_count") or 0),
+        "last_added": int(meta.get("last_added") or 0),
+        "consecutive_failures": int(meta.get("consecutive_failures") or 0),
+        "next_check_at": meta.get("next_check_at") or "",
+        "next_check_ts": float(meta.get("next_check_ts") or 0),
+        "runtime_file": bool(cfg is not None and os.path.isfile(giveaway_runtime_path(cfg.data_dir))),
+    }
+
+
+def refresh_giveaway_catalog(cfg, log=None, state=None, notify=True, force=False, trigger="scheduled", now_ts=None):
+    """拉取最新 Epic 历史赠送记录并增量合并到数据目录；全部来源失败时保留本地目录并发「无法访问」通知。"""
+    if log is None:
+        def log(*_a, **_k):
+            pass
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    base_now = now_local()
+    now = base_now if now_ts == base_now.timestamp() else datetime.fromtimestamp(now_ts, base_now.tzinfo)
+    if state is None:
+        state = State.load(os.path.join(cfg.data_dir, "state.json"))
+    set_giveaway_catalog_runtime_path(cfg.data_dir)
+    log("开始更新 Epic 历史赠送目录（" + ("手动触发" if trigger == "manual" else "定时任务") + "）…")
+    upstream, source, errors = fetch_giveaway_history(cfg, log)
+    meta = dict(state.data.get("giveaway_catalog") or {})
+    meta["last_attempt_at"] = iso_local(now)
+    meta["last_attempt_ts"] = now_ts
+    meta["last_trigger"] = trigger
+    if upstream is None:
+        kept = get_giveaway_catalog()
+        retry_min = max(5, cfg.int("GIVEAWAY_UPDATE_RETRY_MIN", 60))
+        nxt = now + timedelta(seconds=retry_min * 60)
+        meta["last_error"] = "；".join(errors)[:500] or "全部来源均失败"
+        meta["last_failure_at"] = iso_local(now)
+        meta["consecutive_failures"] = int(meta.get("consecutive_failures") or 0) + 1
+        meta["next_check_ts"] = nxt.timestamp()
+        meta["next_check_at"] = iso_local(nxt)
+        state.data["giveaway_catalog"] = meta
+        state.save()
+        log(
+            f"赠送目录更新失败：已尝试 {len(errors)} 个来源均失败（{meta['last_error'][:180]}）；"
+            f"继续使用本地目录（{kept.get('count') or 0} 款，更新于 {kept.get('updated_at') or '未知'}），{retry_min} 分钟后重试",
+            "WARN",
+        )
+        notified = False
+        if notify:
+            detail = f"已尝试 {len(errors)} 个来源均失败（{'；'.join(errors[:3])}）"
+            payload = build_unreachable_payload(
+                "giveaway_catalog", "Epic 历史赠送目录更新失败", detail, [],
+                {"log_hint": os.path.join(cfg.data_dir, "logs")}, now=now,
+            )
+            payload.update({
+                "kept_count": int(kept.get("count") or 0),
+                "kept_updated_at": kept.get("updated_at") or "",
+                "sources_tried": len(errors),
+            })
+            notified = deliver_notification(cfg, state, payload, log, cooldown_key="giveaway_catalog")
+        state.save()
+        return {
+            "ok": False, "errors": errors, "kept_count": int(kept.get("count") or 0),
+            "notified": notified, "sync": giveaway_sync_view(cfg, state),
+        }
+    current = get_giveaway_catalog()
+    merged, added = merge_giveaway_games(current.get("games") or [], upstream)
+    # 只为缺原价的游戏补查（新增游戏通常 1-4 款）；单次最多 20 款，失败不影响目录同步
+    price_budget = max(1, cfg.int("GIVEAWAY_PRICE_LOOKUP_LIMIT", 20))
+    price_timeout = max(4, min(10, cfg.int("GIVEAWAY_UPDATE_TIMEOUT", 12)))
+    priced_new = 0
+    for g in merged:
+        if int(g.get("price") or 0):
+            continue
+        if price_budget <= 0:
+            break
+        price_budget -= 1
+        title = g.get("title") or ""
+        hit = _resolve_giveaway_price(title, timeout=price_timeout)
+        if hit:
+            _, orig, pid, ns, ptitle = hit
+            g["price"] = orig
+            g["currency"] = "USD"
+            g["price_id"] = pid
+            g["price_namespace"] = ns
+            titles = list(g.get("titles") or [title])
+            if ptitle and ptitle not in titles:
+                titles.append(ptitle)
+            g["titles"] = titles
+            priced_new += 1
+    priced_count = sum(1 for g in merged if int(g.get("price") or 0))
+    out = {
+        "version": 1,
+        "updated_at": now.date().isoformat(),
+        "fetched_at": iso_local(now),
+        "currency": "USD",
+        "currency_note": "Epic 美区原价，金额单位为美分",
+        "source": "josephmate/EpicFreeGamesList（多镜像回退）+ Epic Games Launcher GraphQL",
+        "count": len(merged),
+        "priced_count": priced_count,
+        "games": merged,
+    }
+    runtime_path = giveaway_runtime_path(cfg.data_dir)
+    os.makedirs(os.path.dirname(runtime_path), exist_ok=True)
+    tmp_path = runtime_path + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(out, fh, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp_path, runtime_path)
+    except OSError:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    _GIVEAWAY_CATALOG_CACHE.update({"path": "", "mtime": 0.0, "data": None})
+    hours = max(0, cfg.int("GIVEAWAY_UPDATE_HOURS", 24))
+    meta.update({
+        "last_success_at": iso_local(now),
+        "last_success_ts": now_ts,
+        "last_error": "",
+        "consecutive_failures": 0,
+        "last_source": source,
+        "last_count": len(merged),
+        "last_priced_count": priced_count,
+        "last_added": len(added),
+    })
+    if hours > 0:
+        nxt = now + timedelta(hours=hours)
+        meta["next_check_ts"] = nxt.timestamp()
+        meta["next_check_at"] = iso_local(nxt)
+    else:
+        meta["next_check_ts"] = 0
+        meta["next_check_at"] = ""
+    state.data["giveaway_catalog"] = meta
+    (state.data.get("notify") or {}).pop("unreachable:giveaway_catalog", None)
+    state.save()
+    log(
+        f"赠送目录已更新：{len(merged)} 款（带原价 {priced_count} 款，本次新增 {len(added)} 款，补全原价 {priced_new} 款）；"
+        f"来源 {source}；下次检查 {meta.get('next_check_at') or '已关闭自动更新'}"
+    )
+    return {
+        "ok": True, "count": len(merged), "priced_count": priced_count,
+        "added": len(added), "priced_new": priced_new, "source": source,
+        "sync": giveaway_sync_view(cfg, state),
+    }
+
+
+def maybe_update_giveaway_catalog(cfg, state, log, now_ts=None):
+    """守护进程每轮调用：到点才真正拉取，未到点直接返回 None。"""
+    hours = max(0, cfg.int("GIVEAWAY_UPDATE_HOURS", 24))
+    if hours <= 0:
+        return None
+    meta = state.data.get("giveaway_catalog") or {}
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    next_ts = float(meta.get("next_check_ts") or 0)
+    if next_ts and next_ts > now_ts:
+        return None
+    return refresh_giveaway_catalog(cfg, log, state=state, notify=True, trigger="scheduled", now_ts=now_ts)
+
+
 def build_heartbeat_payload(cfg, state, now=None, uptime_s=None):
     """心跳：daemon 周期性发送，Webhook Hub 用「最近 N 分钟没有心跳 → 通知」做失联监测。"""
     now = now or now_local()
@@ -3296,7 +3701,29 @@ def _finish_run(cfg, state, log, started, results, failures, status, alert=None)
         key = alert.get("kind") or alert.get("login_state") or status
         deliver_notification(cfg, state, alert, log, cooldown_key=str(key))
     else:
-        notify_failures(cfg, state, failures, {"log_hint": os.path.join(cfg.data_dir, "logs")}, log)
+        # 领取阶段遇到人机验证 / 登录跳转：走「登录丢失」事件，同时命中统一渠道与特殊渠道（Webhook Hub 现有告警路由）
+        verify_failures = [r for r in failures if r.get("failure_kind") == "verification_required"]
+        login_failures = [r for r in failures if r.get("failure_kind") == "login_lost"]
+        other_failures = [r for r in failures if r.get("failure_kind") not in ("verification_required", "login_lost")]
+        log_hint = os.path.join(cfg.data_dir, "logs")
+        if other_failures:
+            notify_failures(cfg, state, other_failures, {"log_hint": log_hint}, log)
+        if verify_failures:
+            pending_list = [{"offer_id": r.get("offer_id"), "title": r.get("title")} for r in verify_failures]
+            detail = "；".join(
+                f"{r.get('title')}：{r.get('reason')}" + (f"（{r.get('detail')}）" if r.get("detail") else "")
+                for r in verify_failures
+            )
+            alert2 = build_login_lost_payload("security_check", detail, pending_list, {"log_hint": log_hint})
+            deliver_notification(cfg, state, alert2, log, cooldown_key="verification_required")
+        if login_failures:
+            pending_list = [{"offer_id": r.get("offer_id"), "title": r.get("title")} for r in login_failures]
+            detail = "；".join(
+                f"{r.get('title')}：{r.get('reason')}" + (f"（{r.get('detail')}）" if r.get("detail") else "")
+                for r in login_failures
+            )
+            alert3 = build_login_lost_payload("not_logged_in", detail, pending_list, {"log_hint": log_hint})
+            deliver_notification(cfg, state, alert3, log, cooldown_key="claim_login_lost")
         if not failures:
             clear_alert_cooldowns(state)
         if any(r["status"] == "claimed" for r in results):
@@ -3333,6 +3760,7 @@ def compute_next_scheduled(now, run_times):
 def daemon_loop(cfg, log, runner=None):
     runner = runner or Runner(cfg, log)
     log(f"守护进程启动（{APP_NAME} {APP_VERSION}），CDP={cdp_base()}，数据目录={cfg.data_dir}")
+    set_giveaway_catalog_runtime_path(cfg.data_dir)
     try:
         maintain_logs(cfg, log)
     except Exception as exc:  # noqa: BLE001
@@ -3374,6 +3802,11 @@ def daemon_loop(cfg, log, runner=None):
                 maybe_send_heartbeat(cfg, state, log, runner)
             except Exception as exc:  # noqa: BLE001
                 log(f"发送心跳异常（忽略并继续）: {exc}", "WARN")
+            # Epic 历史赠送目录定时更新（多镜像回退；全部失败时保留本地目录并发无法访问通知）
+            try:
+                maybe_update_giveaway_catalog(cfg, state, log)
+            except Exception as exc:  # noqa: BLE001
+                log(f"赠送目录更新异常（忽略并继续）: {exc}", "WARN")
             run_times = cfg.run_times()
             # 计划时间被界面修改过：按新时间重算下一次计划运行
             rt_sig = ",".join(f"{h:02d}:{m:02d}" for h, m in run_times)

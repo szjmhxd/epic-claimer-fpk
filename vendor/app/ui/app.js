@@ -150,6 +150,9 @@
     giveawayQuery: '',
     giveawayFilter: 'all',
     giveawaySort: 'date',
+    giveawayRefreshing: false,
+    journalShots: [],
+    shotViewerIndex: 0,
     settingsDirty: false,
     clock: { epoch: 0, at: 0 },
     runTimer: null,
@@ -394,6 +397,7 @@
 
   function switchTab(tab, keepHash) {
     if (TABS.indexOf(tab) < 0) tab = 'free';
+    closeShotViewer();
     state.tab = tab;
     if (!keepHash && tabFromHash() !== tab) {
       try { history.replaceState(null, '', location.pathname + location.search + '#/' + tab); }
@@ -1050,6 +1054,58 @@
     return card;
   }
 
+  function giveawaySourceLabel(src) {
+    if (String(src || '').indexOf('gh-proxy') >= 0) return 'gh-proxy 镜像';
+    if (String(src || '').indexOf('jsdelivr') >= 0) return 'jsDelivr 镜像';
+    return 'GitHub 直连';
+  }
+
+  function giveawaySyncRow(hg) {
+    var s = (hg && hg.sync) || {};
+    var parts = [];
+    if (s.last_success_at) {
+      parts.push('最近更新 ' + fmtDateTime(s.last_success_at) + (s.last_source ? '（' + giveawaySourceLabel(s.last_source) + '）' : ''));
+    } else if (s.last_attempt_at) {
+      parts.push('尚未成功在线更新，当前使用内置离线快照');
+    } else {
+      parts.push('尚未进行在线更新，当前使用内置离线快照');
+    }
+    if (s.enabled) {
+      parts.push('每 ' + s.interval_hours + ' 小时自动更新');
+      if (s.next_check_at) parts.push('下次 ' + fmtNice(s.next_check_at));
+    } else {
+      parts.push('自动更新已关闭');
+    }
+    if (s.last_added) parts.push('上次新增 ' + s.last_added + ' 款');
+    var line = parts.join(' · ') + '。';
+    var failed = !!s.last_error;
+    if (failed) line += ' 最近失败：' + s.last_error + (s.next_check_at ? '（将于 ' + fmtNice(s.next_check_at) + ' 重试）' : '');
+    var btn = el('button', {
+      type: 'button', class: 'btn btn--tinted btn--compact', disabled: state.giveawayRefreshing,
+      onclick: function () { refreshGiveawayCatalog(); }
+    }, state.giveawayRefreshing ? '正在更新…' : '立即更新');
+    return el('div', { class: 'giveaway-sync-row' },
+      el('p', { class: 'form-hint' + (failed ? ' is-warn-text' : ''), text: line }),
+      btn);
+  }
+
+  function refreshGiveawayCatalog() {
+    if (state.giveawayRefreshing) return;
+    state.giveawayRefreshing = true;
+    if (state.tab === 'history') renderHistory();
+    api('history/giveaways/refresh', { method: 'POST', body: {} }).then(function (res) {
+      state.giveawayRefreshing = false;
+      toast(res.message || '赠送目录已更新', 'ok');
+      if (res.history) state.data.historyGiveaways = res.history;
+      if (state.tab === 'history') renderHistory();
+    }, function (err) {
+      state.giveawayRefreshing = false;
+      toast((err && err.message) || '赠送目录更新失败', 'bad');
+      if (err && err.body && err.body.history) state.data.historyGiveaways = err.body.history;
+      if (state.tab === 'history') renderHistory();
+    });
+  }
+
   function renderHistory() {
     var view = $('#view');
     var hf = state.data.historyFree, hc = state.data.historyClaimed, hg = state.data.historyGiveaways;
@@ -1123,6 +1179,7 @@
         sortValue: state.giveawaySort,
         onSort: function (v) { state.giveawaySort = v; renderHistoryList(); }
       }));
+      out.push(giveawaySyncRow(hg));
     }
     out.push(el('div', { id: 'history-list' }));
     setChildren(view, out);
@@ -1374,6 +1431,85 @@
     );
   }
 
+  // 本页截图预览（dialog 原生焦点圈定 + Esc 关闭 + 左右方向键切换）
+  function ensureShotViewer() {
+    var dlg = $('#shot-viewer');
+    if (dlg) return dlg;
+    dlg = el('dialog', { class: 'shot-viewer', id: 'shot-viewer', 'aria-label': '步骤截图预览' },
+      el('div', { class: 'shot-viewer-inner' },
+        el('div', { class: 'shot-viewer-bar' },
+          el('div', { class: 'shot-viewer-meta' },
+            el('span', { class: 'shot-viewer-title', id: 'shot-viewer-title' }),
+            el('span', { class: 'shot-viewer-count', id: 'shot-viewer-count' })),
+          el('div', { class: 'shot-viewer-actions' },
+            el('button', { type: 'button', class: 'btn btn--plain btn--compact', id: 'shot-viewer-prev', 'aria-label': '上一张截图', onclick: function () { stepShotViewer(-1); } }, '上一张'),
+            el('button', { type: 'button', class: 'btn btn--plain btn--compact', id: 'shot-viewer-next', 'aria-label': '下一张截图', onclick: function () { stepShotViewer(1); } }, '下一张'),
+            el('a', { class: 'btn btn--plain btn--compact', id: 'shot-viewer-raw', target: '_blank', rel: 'noopener' }, '新标签页打开'),
+            el('button', { type: 'button', class: 'btn btn--plain btn--compact shot-viewer-close', id: 'shot-viewer-close', 'aria-label': '关闭截图预览', onclick: function () { closeShotViewer(); } }, '关闭')
+          )),
+        el('div', { class: 'shot-viewer-stage' },
+          el('img', { class: 'shot-viewer-img', id: 'shot-viewer-img', alt: '' })),
+        el('p', { class: 'shot-viewer-caption', id: 'shot-viewer-caption' })));
+    dlg.addEventListener('click', function (ev) { if (ev.target === dlg) closeShotViewer(); });
+    dlg.addEventListener('keydown', function (ev) {
+      if (ev.key === 'ArrowLeft') { ev.preventDefault(); stepShotViewer(-1); }
+      else if (ev.key === 'ArrowRight') { ev.preventDefault(); stepShotViewer(1); }
+    });
+    document.body.appendChild(dlg);
+    return dlg;
+  }
+
+  function updateShotViewer() {
+    var dlg = $('#shot-viewer');
+    var shots = state.journalShots || [];
+    var item = shots[state.shotViewerIndex || 0];
+    if (!dlg || !item) return;
+    var img = $('#shot-viewer-img', dlg);
+    img.src = item.url;
+    img.alt = item.alt || '步骤截图';
+    $('#shot-viewer-title', dlg).textContent = '步骤 ' + (item.n || '—') + ' · ' + (item.title || '截图');
+    $('#shot-viewer-count', dlg).textContent = (state.shotViewerIndex + 1) + ' / ' + shots.length;
+    $('#shot-viewer-caption', dlg).textContent = item.caption || '按 Esc 或点「关闭」返回日志';
+    $('#shot-viewer-raw', dlg).href = item.url;
+    $('#shot-viewer-prev', dlg).disabled = state.shotViewerIndex <= 0;
+    $('#shot-viewer-next', dlg).disabled = state.shotViewerIndex >= shots.length - 1;
+  }
+
+  function openShotViewer(index) {
+    var shots = state.journalShots || [];
+    if (!shots.length) return;
+    var idx = Math.max(0, Math.min(shots.length - 1, Number(index) || 0));
+    state.shotViewerIndex = idx;
+    var dlg = ensureShotViewer();
+    updateShotViewer();
+    if (typeof dlg.showModal === 'function') {
+      if (!dlg.open) dlg.showModal();
+    } else {
+      dlg.setAttribute('open', '');
+    }
+    var closeBtn = $('#shot-viewer-close', dlg);
+    if (closeBtn) closeBtn.focus();
+  }
+
+  function stepShotViewer(delta) {
+    var shots = state.journalShots || [];
+    if (!shots.length) return;
+    var next = Math.max(0, Math.min(shots.length - 1, (state.shotViewerIndex || 0) + delta));
+    if (next === state.shotViewerIndex) return;
+    state.shotViewerIndex = next;
+    updateShotViewer();
+  }
+
+  function closeShotViewer() {
+    var dlg = $('#shot-viewer');
+    if (!dlg) return;
+    if (typeof dlg.close === 'function' && dlg.open) {
+      try { dlg.close(); } catch (e) { dlg.removeAttribute('open'); }
+    } else {
+      dlg.removeAttribute('open');
+    }
+  }
+
   function renderJournalDetailPane() {
     var data = state.data.journalRuns || {};
     var runs = data.runs || [];
@@ -1396,6 +1532,21 @@
     var jinfo = journalStatusInfo(jr.status);
     var jtrig = JOURNAL_TRIGGER_TEXT[jr.trigger] || jr.trigger || '自动';
     var steps = jr.steps || [];
+    var shotItems = [];
+    steps.forEach(function (st) {
+      if (st.screenshot && st.screenshot_url) {
+        var stTitle = JOURNAL_ACTION_TEXT[st.action] || st.action || '步骤';
+        shotItems.push({
+          url: BASE + st.screenshot_url,
+          alt: '步骤 ' + (st.n || '') + ' 截图：' + stTitle,
+          n: st.n || '',
+          title: stTitle,
+          caption: st.message || ''
+        });
+      }
+    });
+    state.journalShots = shotItems;
+    var shotCursor = 0;
     var detailHead = el('div', { class: 'journal-detail-head' },
       el('div', { class: 'row-main' },
         el('span', { class: 'row-title', text: fmtDateTime(jr.started_at) + ' · ' + jtrig + (jr.dry_run ? '（试运行）' : '') }),
@@ -1429,9 +1580,15 @@
           body.push(el('p', { class: 'journal-url', text: (st.title ? st.title + ' · ' : '') + st.url }));
         }
         if (st.screenshot && st.screenshot_url) {
-          var shotUrl = BASE + st.screenshot_url;
-          body.push(el('a', { class: 'journal-shot-link', href: shotUrl, target: '_blank', rel: 'noopener', title: '在新标签页查看原图' },
-            el('img', { class: 'journal-shot', src: shotUrl, alt: '步骤 ' + (st.n || '') + ' 截图：' + title, loading: 'lazy' })));
+          var shotIdx = shotCursor++;
+          var shot = shotItems[shotIdx];
+          body.push(el('button', {
+            type: 'button', class: 'journal-shot-link', title: '点击在当前页面放大查看截图',
+            'aria-label': '放大查看' + shot.alt, 'aria-haspopup': 'dialog',
+            onclick: function () { openShotViewer(shotIdx); }
+          },
+            el('img', { class: 'journal-shot', src: shot.url, alt: shot.alt, loading: 'lazy' }),
+            el('span', { class: 'journal-shot-hint', text: '点击放大查看' })));
         }
         if (st.detail) {
           body.push(el('details', { class: 'journal-detail' },
@@ -2365,7 +2522,7 @@ function settingsNavCategories(s) {
       : '从 Ego / Chrome 导入 Cookie';
     var keepDays = Number(s.journal_retention_days);
     return [
-      { id: 'schedule', title: '定时任务', sub: '每日 ' + times },
+      { id: 'schedule', title: '定时任务', sub: '每日 ' + times + ' · 赠送目录 ' + (Number(s.giveaway_update_hours) > 0 ? '每 ' + s.giveaway_update_hours + ' 小时更新' : '仅手动更新') },
       { id: 'claim', title: '领取行为', sub: '超时 ' + s.page_timeout + 's / ' + s.claim_timeout + 's · 缓存 ' + s.library_cache_hours + 'h' },
       { id: 'login', title: 'Epic 登录态', sub: loginSub },
       { id: 'notify', title: '通知与心跳', sub: (s.webhook_configured ? '统一渠道已配置' : '统一渠道未配置') + ' · ' + (s.heartbeat_enabled ? '心跳每 ' + s.heartbeat_interval_min + ' 分钟' : '心跳关闭') },
@@ -2425,7 +2582,8 @@ function settingsNavCategories(s) {
           el('span', { class: 'static-value is-long', text: whenText(sch.next_run_at) })),
         el('div', { class: 'form-static' },
           el('div', { class: 'static-label', style: { flex: '1' } }, el('span', { text: '接下来 5 次检查时间' }), upcomingList)),
-        formRow('set-retry', '失败重试间隔（分钟）', '有失败项或未完成时，按这个间隔再次尝试（5–10080）', numberInput('set-retry', s.retry_cooldown_min, 5, 10080))
+        formRow('set-retry', '失败重试间隔（分钟）', '有失败项或未完成时，按这个间隔再次尝试（5–10080）', numberInput('set-retry', s.retry_cooldown_min, 5, 10080)),
+        formRow('set-giveaway-update', '历史赠送目录更新周期（小时）', '定时从公开清单拉取 Epic 历史赠送记录并补全原价（0–168）；0 表示只在「历史 → Epic 送过」里手动更新。全部来源失败时会按「无法访问」发通知，并继续使用本地目录', numberInput('set-giveaway-update', s.giveaway_update_hours, 0, 168))
       )
     ];
 
@@ -2508,7 +2666,7 @@ function settingsNavCategories(s) {
           el('div', { class: 'static-label' }, el('span', { text: '登录丢失' }), el('small', { text: 'Epic 未登录或被安全验证拦截，通知统一渠道' })),
           switchControl('set-notify-login-lost', '登录丢失通知', !!s.notify_login_lost)),
         el('div', { class: 'form-static' },
-          el('div', { class: 'static-label' }, el('span', { text: '无法访问' }), el('small', { text: 'Epic 免费列表接口失败或 Chrome 浏览器 CDP 不可达，通知统一渠道' })),
+          el('div', { class: 'static-label' }, el('span', { text: '无法访问' }), el('small', { text: 'Epic 免费列表接口失败、历史赠送目录全部来源同步失败或 Chrome 浏览器 CDP 不可达，通知统一渠道' })),
           switchControl('set-notify-unreachable', '无法访问通知', !!s.notify_unreachable)),
         el('div', { class: 'form-static' },
           el('div', { class: 'static-label' }, el('span', { text: '登录丢失 → 特殊渠道' }), el('small', { text: '额外发到特殊告警渠道' + specialHint })),
@@ -2624,6 +2782,7 @@ function settingsNavCategories(s) {
     claim_timeout: 'set-claim-timeout',
     page_timeout: 'set-page-timeout',
     library_cache_hours: 'set-library-cache',
+    giveaway_update_hours: 'set-giveaway-update',
     log_rotate_hours: 'set-log-rotate',
     log_keep_files: 'set-log-keep',
     journal_retention_days: 'set-journal-keep-days',
@@ -2704,6 +2863,7 @@ function settingsNavCategories(s) {
       claim_timeout: readNumber('set-claim-timeout'),
       page_timeout: readNumber('set-page-timeout'),
       library_cache_hours: readNumber('set-library-cache'),
+      giveaway_update_hours: readNumber('set-giveaway-update'),
       log_rotate_hours: readNumber('set-log-rotate'),
       log_keep_files: readNumber('set-log-keep'),
       journal_retention_days: readNumber('set-journal-keep-days'),
