@@ -182,6 +182,7 @@
     journalFilter: 'all',
     settingsCat: 'schedule',
     settingsDetailOpen: false,
+    disclaimerJump: false,
     agentKeyPlain: null,
     agentKeyBase: ''
   };
@@ -561,6 +562,7 @@
     } else {
       foot.appendChild(el('span', { text: '正在读取计划…' }));
     }
+    foot.appendChild(el('p', { class: 'sidebar-disclaimer', text: '非 Epic 官方工具 · 自动领取可能违反 Epic 服务条款并导致账号风险，仅供个人学习研究，请自行评估。' }));
 
     // 工具栏：任何页签都可以「独立页面」在新标签页打开同一个飞牛网关地址（复用飞牛登录态）
     var actions = $('#toolbar-actions');
@@ -2528,7 +2530,8 @@ function settingsNavCategories(s) {
       { id: 'login', title: 'Epic 登录态', sub: loginSub },
       { id: 'notify', title: '通知与心跳', sub: (s.webhook_configured ? '统一渠道已配置' : '统一渠道未配置') + ' · ' + (s.heartbeat_enabled ? '心跳每 ' + s.heartbeat_interval_min + ' 分钟' : '心跳关闭') },
       { id: 'logs', title: '日志与归档', sub: '每 ' + s.log_rotate_hours + ' 小时切割 · 保留 ' + s.log_keep_files + ' 份 · 轨迹 ' + (keepDays === 0 ? '不限天数' : keepDays + ' 天') },
-      { id: 'agent', title: 'Agent API', sub: '高权限临时 Key 与独立监听端口' }
+      { id: 'agent', title: 'Agent API', sub: '高权限临时 Key 与独立监听端口' },
+      { id: 'disclaimer', title: '免责声明', sub: '非 Epic 官方工具 · 使用前请阅读' }
     ];
   }
 
@@ -2553,6 +2556,8 @@ function settingsNavCategories(s) {
     Array.prototype.forEach.call(wb.querySelectorAll('.settings-panel'), function (panel) {
       panel.hidden = panel.dataset.settingsCat !== state.settingsCat;
     });
+    var savebar = wb.querySelector('.settings-savebar');
+    if (savebar) savebar.hidden = state.settingsCat === 'disclaimer';
     if (open && isNarrowLayout()) {
       try { window.scrollTo(0, 0); } catch (e) { /* 忽略滚动失败 */ }
     }
@@ -2718,7 +2723,24 @@ function settingsNavCategories(s) {
     // ---- Agent API ----
     var agentPanel = [el('div', { id: 'agent-keys-section' })];
 
-    var panels = { schedule: schedulePanel, claim: claimPanel, login: loginPanel, notify: notifyPanel, logs: logsPanel, agent: agentPanel };
+    // ---- 免责声明（只读） ----
+    var disclaimerPanel = [
+      el('h2', { class: 'list-section-header', text: '免责声明与使用边界' }),
+      el('div', { class: 'list disclaimer-body' },
+        el('p', { class: 'disclaimer-lead', text: '本应用为个人开发的非官方第三方工具，与 Epic Games, Inc. 无任何隶属、合作、授权或背书关系。请在使用前完整阅读以下说明；继续使用即表示你已理解并自行承担相关风险。' }),
+        el('ul', { class: 'disclaimer-list' },
+          el('li', null, el('strong', { text: '非官方项目：' }), el('span', { text: 'Epic Games、Epic Games Store 及相关名称、商标、游戏素材归其各自权利人所有，本应用不主张任何相关权利。' })),
+          el('li', null, el('strong', { text: '仅供个人学习与技术研究：' }), el('span', { text: '请勿用于商业代领、批量注册、账号交易、绕过风控或侵害平台及他人合法权益的用途。' })),
+          el('li', null, el('strong', { text: '遵守服务条款与账号风险：' }), el('span', { text: '自动访问与领取可能不符合 Epic 服务条款或其他规则，存在账号被限制、暂停或封禁，以及领取失败、游戏或优惠失效等风险。请自行查阅并遵守 Epic 最新条款；如不同意或无法接受风险，请停止使用并改用官方客户端 / 商店手动领取。' })),
+          el('li', null, el('strong', { text: '不破解或绕过验证：' }), el('span', { text: '不会破解、转发或自动提交验证码 / 人机校验；遇到验证会中断并通知，由用户在官方页面手动完成。' })),
+          el('li', null, el('strong', { text: '无担保与责任限制：' }), el('span', { text: '软件按 AGPL-3.0-only「现状」提供，不附带任何明示或暗示担保；因使用或无法使用本应用产生的账号处罚、数据或资产损失、法律争议及第三方索赔等风险与损失由使用者自行承担，作者不承担责任（适用法律另有强制规定的除外）。' })),
+          el('li', null, el('strong', { text: '登录态与隐私：' }), el('span', { text: '应用不收集 Epic 账号密码，仅复用本机浏览器登录态；请妥善保管 Cookie、临时 Key、Webhook 与邮件网关密钥，不要公开分享。' }))
+        ),
+        el('p', { class: 'disclaimer-muted', text: '完整声明见仓库 DISCLAIMER.md；第三方参考项目及许可证见 README「代码参考声明」。本项目按 AGPL-3.0-only 许可证发布。' })
+      )
+    ];
+
+    var panels = { schedule: schedulePanel, claim: claimPanel, login: loginPanel, notify: notifyPanel, logs: logsPanel, agent: agentPanel, disclaimer: disclaimerPanel };
 
     var navButtons = categories.map(function (c) {
       var isActive = c.id === active;
@@ -2744,7 +2766,7 @@ function settingsNavCategories(s) {
       el('div', { class: 'settings-detail' },
         el('button', { type: 'button', class: 'btn btn--plain btn--compact settings-back', onclick: function () { setSettingsCat(state.settingsCat, false); } }, '‹ 返回设置'),
         panelNodes,
-        el('div', { class: 'form-actions settings-savebar' },
+        el('div', { class: 'form-actions settings-savebar', hidden: active === 'disclaimer' },
           saveBtn,
           el('p', { class: 'form-hint', text: '配置文件：' + (s.env_file || 'epic-claimer.env') + '。保存后立即生效，不需要重启应用。' }))
       )
@@ -2752,6 +2774,10 @@ function settingsNavCategories(s) {
 
     setChildren(view, [workbench]);
     renderAgentKeysSection();
+    if (state.disclaimerJump) {
+      state.disclaimerJump = false;
+      setSettingsCat(active, true);
+    }
   }
 
   function armClear(btn, key) {
@@ -2961,6 +2987,12 @@ function settingsNavCategories(s) {
     document.addEventListener('click', function (e) {
       var btn = e.target.closest ? e.target.closest('[data-tab]') : null;
       if (btn) switchTab(btn.dataset.tab, false);
+    });
+    var disclaimerMore = document.getElementById('disclaimer-more');
+    if (disclaimerMore) disclaimerMore.addEventListener('click', function () {
+      state.settingsCat = 'disclaimer';
+      state.disclaimerJump = true;
+      switchTab('settings');
     });
     window.addEventListener('hashchange', function () {
       var tab = tabFromHash();

@@ -41,7 +41,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.11.0"
+APP_VERSION = "1.11.1"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -4391,7 +4391,12 @@ def print_status(cfg, state, log):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Epic 免费游戏自动领取（fnOS 原生，CDP 复用飞牛 Chrome 浏览器）")
+    ap = argparse.ArgumentParser(
+        description="Epic 免费游戏自动领取（fnOS 原生，CDP 复用飞牛 Chrome 浏览器）",
+        epilog="免责声明：本工具为非 Epic 官方第三方项目，与 Epic Games 无任何隶属、合作或背书关系；"
+               "自动访问与领取可能违反 Epic 服务条款并导致账号被限制、暂停或封禁等风险，"
+               "仅供个人学习与技术研究，不破解或绕过验证码；请自行评估并优先使用官方客户端/商店手动领取。"
+               "完整声明见仓库 DISCLAIMER.md。")
     ap.add_argument("--check", action="store_true", help="只检查免费列表 / CDP / 登录态，不领取")
     ap.add_argument("--once", action="store_true", help="领取一次后退出")
     ap.add_argument("--daemon", action="store_true", help="常驻守护：按 RUN_TIMES 计划与失败重试冷却自动运行")

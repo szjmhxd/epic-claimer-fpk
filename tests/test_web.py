@@ -218,12 +218,14 @@ class WebTests(BaseWebTest):
         self.assertEqual(code, 200)
         html = raw.decode("utf-8")
         self.assertIn("Epic 免费游戏", html)
+        self.assertIn("免责声明", html)
+        self.assertIn("disclaimer-more", html)
         self.assertIn("script-src 'self'", headers.get("Content-Security-Policy", ""))
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
         self.assertNotIn("style=", html)  # 不得出现被 CSP style-src 'self' 拦截的内联样式
         self.assertNotIn("<script>", html)
 
-        for path, needle in (("/app.css", ".game-card"), ("/app.js", "fetch("), ("/favicon.svg", "<svg")):
+        for path, needle in (("/app.css", ".app-disclaimer"), ("/app.js", "fetch("), ("/app.js", "免责声明与使用边界"), ("/favicon.svg", "<svg")):
             code, _, body = self.request(path)
             self.assertEqual(code, 200, path)
             self.assertIn(needle, body.decode("utf-8"), path)

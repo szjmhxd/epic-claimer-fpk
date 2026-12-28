@@ -1,5 +1,7 @@
 # Webhook Hub 接入补充说明
 
+> **免责声明**：epic-claimer 为非官方第三方工具，与 Epic Games 无关联；自动领取可能违反 Epic 服务条款并导致账号风险，仅供个人学习研究，请自行评估并优先使用官方渠道手动领取。详见 [DISCLAIMER.md](../DISCLAIMER.md)。
+
 > 日常配置与验证可直接用图形界面的「通知」「设置」页完成：填写 / 清除统一 Webhook URL 与特殊 Webhook URL、按事件发送测试通知、查看心跳状态、在「通知记录」里查看每条通知发往「统一 / 特殊」渠道是否成功。也可以选择各事件是否开启通知（领取成功 / 领取失败 / 登录丢失 / 无法访问）。
 
 ## 消息事件（`event`）
@@ -13,7 +15,7 @@
 | `heartbeat` | `info` | 守护进程心跳（默认每 5 分钟评估一次） | 否 | `Epic 领取器心跳：…` |
 | `test` | `info` | 界面 / CLI 测试（`test=true`） | 按测试事件 | `Epic 领取器测试通知（…），不是真实事件` |
 
-公共字段：`source=epic-claimer`、`app=epic-claimer/1.11.0`、`event`、`level`、`message`、`time`、`host`、`test`（仅测试）。各事件附加字段：
+公共字段：`source=epic-claimer`、`app=epic-claimer/1.11.1`、`event`、`level`、`message`、`time`、`host`、`test`（仅测试）。各事件附加字段：
 
 - `claim_success`：`claimed[]`（`offer_id` / `title` / `note`）、`claimed_total`、`already_owned`、`total_failures`、`run_time`；
 - `claim_failed` / `login_lost`：`failures[]`（`offer_id` / `title` / `reason` / `detail`）、`total_failures`、`run_time`、`alert_kind` / `failure_kind`（如 `login_lost` / `security_check` / `verification_required`）；
@@ -25,7 +27,7 @@
 ```json
 {
   "source": "epic-claimer",
-  "app": "epic-claimer/1.11.0",
+  "app": "epic-claimer/1.11.1",
   "event": "login_lost",
   "level": "error",
   "test": false,
@@ -44,7 +46,7 @@
 ```json
 {
   "source": "epic-claimer",
-  "app": "epic-claimer/1.11.0",
+  "app": "epic-claimer/1.11.1",
   "event": "heartbeat",
   "level": "info",
   "test": false,
