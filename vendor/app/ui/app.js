@@ -13,7 +13,7 @@
   var REFRESH_MS = 15000;
   var TICK_MS = 20000;
 
-  var TITLES = { free: '免费', history: '历史', notify: '通知', settings: '设置' };
+  var TITLES = { free: '免费', history: '历史', notify: '通知', logs: '日志', settings: '设置' };
 
   var ICONS = {
     clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.8"/></svg>',
@@ -111,7 +111,7 @@
     cli: '命令行', check: '检查', auto: '自动'
   };
 
-  var TABS = ['free', 'history', 'notify', 'settings'];
+  var TABS = ['free', 'history', 'notify', 'logs', 'settings'];
 
   var state = {
     tab: 'free',
@@ -152,6 +152,13 @@
     selectedJournalId: '',
     journalUserPicked: false,
     loadingJournal: false,
+    logsSeg: 'raw',
+    logsAuto: true,
+    logsLastFetch: 0,
+    logsSig: '',
+    journalSig: '',
+    logsPolling: false,
+    journalPolling: false,
     agentKeyPlain: null,
     agentKeyBase: ''
   };
@@ -285,6 +292,13 @@
     return d.getFullYear() === new Date().getFullYear() ? fmtShort(d) : fmtDateTime(iso);
   }
 
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
+  }
+
   function fmtMoney(cents) {
     var n = Number(cents);
     if (!isFinite(n) || n <= 0) return '—';
@@ -374,7 +388,8 @@
   function needEndpoints(tab) {
     if (tab === 'free') return ['overview'];
     if (tab === 'history') return ['historyFree', 'historyClaimed', 'historyGiveaways'];
-    if (tab === 'notify') return ['notifications', 'logs', 'debugFiles', 'journalRuns'];
+    if (tab === 'notify') return ['notifications', 'debugFiles'];
+    if (tab === 'logs') return ['logs', 'journalRuns'];
     if (tab === 'settings') return ['settings', 'agentKeys'];
     return [];
   }
@@ -385,10 +400,10 @@
     if (name === 'historyClaimed') return api('history/claimed');
     if (name === 'historyGiveaways') return api('history/giveaways');
     if (name === 'notifications') return api('notifications');
-    if (name === 'logs') return api('logs?lines=120');
+    if (name === 'logs') return api('logs?lines=300');
     if (name === 'debugFiles') return api('debug/files');
     if (name === 'settings') return api('settings');
-    if (name === 'journalRuns') return api('journal/runs?limit=10');
+    if (name === 'journalRuns') return api('journal/runs?limit=20');
     if (name === 'agentKeys') return api('agent-keys');
     return Promise.reject(new Error('未知接口'));
   }
@@ -418,7 +433,13 @@
         if (!silent || !state.data[name]) state.errors[tab] = err.message || '加载失败';
       });
     })).then(function () {
-      if (tab === 'notify') return refreshSelectedJournal();
+      if (tab === 'logs') {
+        state.logsLastFetch = Date.now();
+        state.logsSig = logSignature(state.data.logs);
+        return refreshSelectedJournal().then(function () {
+          state.journalSig = journalSignature();
+        });
+      }
     }).then(function () {
       state.loading[tab] = false;
       if (state.tab === tab) {
@@ -494,7 +515,8 @@
       if (hc) parts.push('在库中 ' + hc.total + ' 款');
       if (hg) parts.push('Epic 送过 ' + hg.total + ' 款');
       sub = parts.join(' · ');
-    } else if (tab === 'notify') sub = 'Webhook Hub 通知与运行日志';
+    } else if (tab === 'notify') sub = 'Webhook Hub 通知与运行记录';
+    else if (tab === 'logs') sub = '实时刷新 · 日志定时切割';
     else if (tab === 'settings') sub = '修改后立即写入配置并生效';
     $('#page-sub').textContent = sub;
 
@@ -533,6 +555,8 @@
       actions.appendChild(el('button', { type: 'button', class: 'btn btn--tinted btn--compact', onclick: function () { loadTab('history', false); } }, icon('refresh'), '刷新'));
     } else if (tab === 'notify') {
       actions.appendChild(el('button', { type: 'button', class: 'btn btn--tinted btn--compact', onclick: function () { loadTab('notify', false); } }, icon('refresh'), '刷新'));
+    } else if (tab === 'logs') {
+      actions.appendChild(el('button', { type: 'button', class: 'btn btn--tinted btn--compact', onclick: function () { refreshActiveLogs(true); } }, icon('refresh'), '刷新'));
     }
 
     var brand = $('#brand-version');
@@ -554,6 +578,7 @@
     if (tab === 'free') renderFree();
     else if (tab === 'history') renderHistory();
     else if (tab === 'notify') renderNotify();
+    else if (tab === 'logs') renderLogs();
     else if (tab === 'settings') {
       if (state.settingsDirty) return; // 用户正在编辑，不覆盖表单
       renderSettingsFromData();
@@ -1222,13 +1247,13 @@
     }
   }
 
-  // ----- 通知页 -----
+  // ----- 日志页：每一步截图日志（运行轨迹） -----
   function selectJournal(id) {
     if (!id) return;
     state.selectedJournalId = id;
     state.journalUserPicked = true;
     state.loadingJournal = true;
-    if (state.tab === 'notify') renderNotify();
+    if (state.tab === 'logs') renderLogs();
     api('journal/run?id=' + encodeURIComponent(id)).then(function (res) {
       if (state.selectedJournalId !== id) return;
       state.data.journalRun = res.run || null;
@@ -1236,16 +1261,18 @@
       toast(err.message || '读取运行轨迹失败', 'bad');
     }).then(function () {
       state.loadingJournal = false;
-      if (state.tab === 'notify') renderNotify();
+      state.journalSig = journalSignature();
+      if (state.tab === 'logs') renderLogs();
     });
   }
 
   function reloadJournals() {
-    api('journal/runs?limit=10').then(function (res) {
+    api('journal/runs?limit=20').then(function (res) {
       state.data.journalRuns = res;
       return refreshSelectedJournal();
     }).then(function () {
-      if (state.tab === 'notify') { renderNotify(); renderShell(); }
+      state.journalSig = journalSignature();
+      if (state.tab === 'logs') { renderLogs(); renderShell(); }
     }).catch(function (err) {
       toast(err.message || '刷新运行轨迹失败', 'bad');
     });
@@ -1255,17 +1282,15 @@
     var data = state.data.journalRuns || {};
     var runs = data.runs || [];
     out.push(el('div', { class: 'list-section-header row-between' },
-      el('span', { text: '运行轨迹与截图（' + runs.length + '）' }),
-      el('button', { type: 'button', class: 'btn btn--plain btn--compact', onclick: reloadJournals },
-        icon('refresh'), '刷新轨迹')));
-    out.push(el('p', { class: 'form-hint', text: '每次运行都会记录每一步做了什么、点击了哪里（坐标与按钮文案）、当时的页面地址与截图，方便排查失败原因；自动保留最近 30 次。也可通过 Agent API 实时读取。' }));
+      el('span', { text: '每一步截图日志（' + runs.length + '）' })));
+    out.push(el('p', { class: 'form-hint', text: '每次运行记录每一步做了什么、点击了哪里（坐标与按钮文案）、当时的页面地址与截图；运行中每 2 秒自动刷新。定时清理保留最近 30 次 / 30 天，每次最多 40 张截图。' }));
     if (!runs.length) {
       out.push(el('div', { class: 'card' },
-        el('p', { class: 't-subhead t-secondary', text: '还没有运行轨迹。点击「立即领取」或等到下次定时任务执行后，这里会出现每一步的操作记录与截图。' }),
+        el('p', { class: 't-subhead t-secondary', text: '还没有步骤截图日志。点击「立即领取」或等到下次定时任务执行后，这里会实时出现每一步的操作记录与截图。' }),
         el('p', { class: 'form-hint', text: data.dir || '' })));
       return;
     }
-    var runItems = runs.slice(0, 8).map(function (r) {
+    var runItems = runs.slice(0, 20).map(function (r) {
       var active = r.id === state.selectedJournalId;
       var info = journalStatusInfo(r.status);
       var trig = JOURNAL_TRIGGER_TEXT[r.trigger] || r.trigger || '自动';
@@ -1343,7 +1368,7 @@
       detailNodes.push(el('div', { class: 'journal-steps' }, stepNodes));
     }
     out.push(el('div', { class: 'card journal-card' }, detailNodes));
-    out.push(el('p', { class: 'form-hint', text: '轨迹目录：' + (jr.journal_dir || data.dir || 'journal/') + '（保留最近 30 次，每次最多 40 张截图）' }));
+    out.push(el('p', { class: 'form-hint', text: '每次运行保存在数据目录的 journal/ 下（最多保留最近 30 次 / 30 天，每次最多 40 张截图）' }));
   }
 
   function renderNotify() {
@@ -1472,28 +1497,12 @@
       })));
     }
 
-    // 运行轨迹（每步操作 + 点击坐标 + 截图）
-    renderJournalSection(out);
-
-    // 运行日志
-    out.push(el('div', { class: 'list-section-header row-between' },
-      el('span', { text: '运行日志' }),
-      el('a', { class: 'btn btn--plain btn--compact', href: BASE + 'api/logs/download', download: 'claimer.log', title: '下载完整日志文件 claimer.log' },
-        '下载完整日志')));
-    if (!logs || !logs.lines || !logs.lines.length) {
-      out.push(el('div', { class: 'card' },
-        el('p', { class: 't-subhead t-secondary', text: logs && logs.exists === false ? '日志文件还未生成，守护进程运行后会出现。' : '暂时没有日志内容。' }),
-        logs ? el('p', { class: 'form-hint', text: logs.path }) : null));
-    } else {
-      out.push(el('pre', { class: 'log-block', tabindex: '0', 'aria-label': '最近 120 行运行日志', text: logs.lines.join('\n') }));
-      out.push(el('p', { class: 'form-hint', text: '显示最近 ' + logs.lines.length + ' 行 · 日志文件 ' + logs.path + ' · 可用上方「下载完整日志」导出' }));
-    }
-    if (logs && logs.exists && logs.lines && logs.lines.length && state.tab === 'notify') {
-      // 保留手动刷新入口：立即重新拉取日志与界面数据
-      var refreshLogsBtn = el('button', { type: 'button', class: 'btn btn--plain btn--compact', onclick: function () { loadTab('notify', false); } },
-        icon('refresh'), '刷新日志');
-      out.push(el('div', { class: 'test-row' }, refreshLogsBtn));
-    }
+    // 运行日志与每一步截图已移到独立的「日志」页
+    out.push(el('div', { class: 'list-section-header row-between' }, el('span', { text: '运行日志与步骤截图' })));
+    out.push(el('section', { class: 'card' },
+      el('p', { class: 't-subhead t-secondary', text: '纯文本运行日志与每一步截图日志已移到独立的「日志」页，支持实时刷新、暂停、下载归档与定时切割。' }),
+      el('div', { class: 'form-actions' },
+        el('button', { type: 'button', class: 'btn btn--tinted btn--block', onclick: function () { switchTab('logs'); } }, '打开日志页'))));
 
     // 失败截图 / 诊断文件（领取失败时自动保存页面文本 + 截图，方便后续优化）
     var dbg = state.data.debugFiles || {};
@@ -1524,6 +1533,268 @@
     }
 
     setChildren(view, out);
+  }
+
+  // ----- 日志页（纯日志 / 每一步截图日志，支持实时刷新与定时切割） -----
+  function fmtClockSec(d) {
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  function logSignature(logs) {
+    if (!logs) return '';
+    var lines = logs.lines || [];
+    var arch = (logs.archives || []).map(function (a) { return a.name + ':' + a.size; }).join(',');
+    var rot = logs.rotation || {};
+    return [logs.exists ? 1 : 0, logs.size || 0, logs.mtime_ts || 0, lines.length,
+      lines.length ? lines[lines.length - 1] : '', arch, rot.next_rotate_at || '', rot.last_rotate_at || ''].join('|');
+  }
+
+  function journalSignature() {
+    var runs = (state.data.journalRuns && state.data.journalRuns.runs) || [];
+    var jr = state.data.journalRun;
+    var rSig = runs.map(function (r) { return [r.id, r.status, r.step_count, r.screenshot_count].join(':'); }).join(',');
+    var jSig = jr ? [jr.id, jr.status, (jr.steps || []).length, jr.finished_at || '', jr.error || ''].join(':') : '';
+    return [rSig, state.selectedJournalId || '', jSig].join('|');
+  }
+
+  function logLiveState() {
+    var runs = (state.data.journalRuns && state.data.journalRuns.runs) || [];
+    if (!state.logsAuto) return { text: '自动刷新已暂停', cls: 'is-paused' };
+    if (state.logsSeg === 'raw') return { text: '实时刷新中 · 每 2 秒自动更新', cls: '' };
+    if (runs.length && runs[0].running) return { text: '正在运行 · 每 2 秒刷新每一步与截图', cls: '' };
+    return { text: '实时刷新中 · 每 2 秒检查新运行', cls: '' };
+  }
+
+  function logHintText() {
+    var logs = state.data.logs || {};
+    var rot = logs.rotation || {};
+    var keepDays = rot.journal_retention_days;
+    if (keepDays === undefined || keepDays === null) keepDays = 30;
+    var prefix = state.logsSeg === 'raw' ? '日志文件 logs/claimer.log · ' : '';
+    return prefix + '每 ' + (rot.rotate_hours || 24) + ' 小时自动切割，保留最近 ' + (rot.keep_files || 14) + ' 份归档'
+      + ' · 步骤截图轨迹保留 ' + (Number(keepDays) === 0 ? '不限天数' : keepDays + ' 天') + ' / 最多 30 次'
+      + ' · 上次归档 ' + (rot.last_rotate_at ? fmtNice(rot.last_rotate_at) : '—')
+      + ' · 下次 ' + (rot.next_rotate_at ? fmtNice(rot.next_rotate_at) : '—');
+  }
+
+  function updateLogHeaderLeaves() {
+    var logs = state.data.logs || {};
+    var live = logLiveState();
+    var dot = $('#log-live-dot');
+    if (dot) dot.className = 'log-live-dot' + (live.cls ? ' ' + live.cls : '');
+    var lt = $('#log-live-text');
+    if (lt) lt.textContent = live.text;
+    var up = $('#log-updated-text');
+    if (up) up.textContent = state.logsLastFetch ? ('最近更新 ' + fmtClockSec(new Date(state.logsLastFetch))) : '等待刷新';
+    var fm = $('#log-file-meta');
+    if (fm) {
+      if (state.logsSeg === 'raw') {
+        fm.textContent = 'claimer.log · ' + (logs.exists ? (fmtBytes(logs.size) + ' · 最近 ' + ((logs.lines || []).length) + ' 行') : '尚未生成');
+      } else {
+        var runs = (state.data.journalRuns && state.data.journalRuns.runs) || [];
+        fm.textContent = '步骤轨迹 · 共 ' + runs.length + ' 次';
+      }
+    }
+    var hint = $('#log-hint');
+    if (hint) hint.textContent = logHintText();
+  }
+
+  function logControlCardChildren() {
+    var logs = state.data.logs || {};
+    var raw = state.logsSeg === 'raw';
+    var live = logLiveState();
+    return [
+      el('div', { class: 'log-live-row' },
+        el('span', { class: 'log-live-dot' + (live.cls ? ' ' + live.cls : ''), id: 'log-live-dot', 'aria-hidden': 'true' }),
+        el('span', { class: 'log-live-text', id: 'log-live-text', text: live.text }),
+        el('span', { class: 'log-updated-text', id: 'log-updated-text', text: state.logsLastFetch ? ('最近更新 ' + fmtClockSec(new Date(state.logsLastFetch))) : '等待刷新' }),
+        el('span', { class: 'log-updated-text', id: 'log-file-meta', text: raw
+          ? ('claimer.log · ' + (logs.exists ? (fmtBytes(logs.size) + ' · 最近 ' + ((logs.lines || []).length) + ' 行') : '尚未生成'))
+          : ('步骤轨迹 · 共 ' + (((state.data.journalRuns || {}).runs || []).length) + ' 次') })
+      ),
+      el('div', { class: 'log-actions' },
+        el('button', {
+          type: 'button', id: 'log-toggle-auto', class: 'btn btn--plain btn--compact', 'aria-pressed': state.logsAuto ? 'true' : 'false',
+          onclick: toggleLogsAuto, title: state.logsAuto ? '暂停自动刷新（仍可手动刷新）' : '恢复每 2 秒自动刷新'
+        }, state.logsAuto ? '暂停自动刷新' : '继续自动刷新'),
+        el('button', { type: 'button', class: 'btn btn--plain btn--compact', onclick: function () { refreshActiveLogs(true); } },
+          icon('refresh'), '刷新'),
+        raw ? el('button', { type: 'button', class: 'btn btn--tinted btn--compact', onclick: function (e) { rotateLogs(e.currentTarget); } }, '立即切割') : null,
+        raw ? el('a', { class: 'btn btn--plain btn--compact', href: BASE + 'api/logs/download', download: 'claimer.log', title: '下载当前日志文件 claimer.log' }, '下载当前日志') : null
+      ),
+      el('p', { class: 'form-hint', id: 'log-hint', text: logHintText() })
+    ];
+  }
+
+  function logControlCard() {
+    return el('section', { class: 'card logs-control-card', id: 'logs-control-card', 'aria-label': '日志实时刷新与切割' }, logControlCardChildren());
+  }
+
+  function archiveNodes(logs) {
+    var archives = (logs && logs.archives) || [];
+    var rot = (logs && logs.rotation) || {};
+    if (!archives.length) {
+      return [el('div', { class: 'card' },
+        el('p', { class: 't-subhead t-secondary', text: '还没有历史归档。到达切割周期或点「立即切割」后，旧日志会归档到这里。' }),
+        el('p', { class: 'form-hint', text: '归档目录：logs/archive/ · 最多保留 ' + (rot.keep_files || 14) + ' 份，超出后自动清理最旧的归档。' }))];
+    }
+    return [el('div', { class: 'list' }, archives.map(function (a) {
+      var href = BASE + (a.download_url || ('api/logs/archive?name=' + encodeURIComponent(a.name || '')));
+      return el('div', { class: 'result-row log-archive-row' },
+        el('div', { class: 'row-main' },
+          el('span', { class: 'row-title', text: a.name || '—' }),
+          el('span', { class: 'row-sub', text: fmtDateTime(a.mtime) + ' · ' + fmtBytes(a.size) })),
+        el('a', { class: 'btn btn--plain btn--compact', href: href, download: a.name || 'log.txt', title: '下载这份归档日志' }, '下载'));
+    }))];
+  }
+
+  function renderRawLogNodes(out) {
+    var logs = state.data.logs || {};
+    var lines = logs.lines || [];
+    var has = !!(logs.exists && lines.length);
+    out.push(el('pre', { class: 'log-block log-stream', id: 'log-stream', tabindex: '0', 'aria-label': '最近 300 行运行日志', hidden: !has, text: lines.join('\n') }));
+    out.push(el('div', { class: 'card', id: 'log-empty', hidden: has },
+      el('p', { class: 't-subhead t-secondary', text: logs.exists === false ? '日志文件还未生成，守护进程运行后会自动出现；本页会实时刷新。' : '当前日志文件为空，新的运行日志会在几秒内自动显示。' }),
+      el('p', { class: 'form-hint', text: logs.path || '' })));
+    out.push(el('p', { class: 'form-hint', id: 'log-stream-foot', text: has
+      ? ('显示最近 ' + lines.length + ' 行（自动跟随最新日志，向上翻阅时不会跳回底部）')
+      : '当前日志文件 ' + (logs.path || 'logs/claimer.log') }));
+    var archives = logs.archives || [];
+    out.push(el('div', { class: 'list-section-header row-between' },
+      el('span', { id: 'log-archive-title', text: '历史归档（' + archives.length + '）' })));
+    var wrap = el('div', { id: 'log-archives-wrap' }, archiveNodes(logs));
+    wrap.dataset.archiveSig = archives.map(function (a) { return a.name + ':' + a.size; }).join(',');
+    out.push(wrap);
+  }
+
+  function renderLogs() {
+    var view = $('#view');
+    var out = [];
+    out.push(el('div', { class: 'segmented', role: 'group', 'aria-label': '日志类型' },
+      el('button', { type: 'button', 'aria-pressed': state.logsSeg === 'raw' ? 'true' : 'false', onclick: function () { setLogsSeg('raw'); } }, '纯日志'),
+      el('button', { type: 'button', 'aria-pressed': state.logsSeg === 'journal' ? 'true' : 'false', onclick: function () { setLogsSeg('journal'); } }, '每一步截图日志')));
+    out.push(logControlCard());
+    if (state.logsSeg === 'raw') {
+      renderRawLogNodes(out);
+    } else {
+      renderJournalSection(out);
+    }
+    setChildren(view, out);
+    updateLogHeaderLeaves();
+    if (state.logsSeg === 'raw') {
+      var pre = $('#log-stream');
+      if (pre && state.logsAuto) pre.scrollTop = pre.scrollHeight;
+    }
+  }
+
+  function setLogsSeg(seg) {
+    if (state.logsSeg === seg) return;
+    state.logsSeg = seg;
+    renderLogs();
+    refreshActiveLogs(true);
+  }
+
+  function toggleLogsAuto() {
+    state.logsAuto = !state.logsAuto;
+    updateLogHeaderLeaves();
+    var btn = $('#log-toggle-auto');
+    if (btn) {
+      btn.textContent = state.logsAuto ? '暂停自动刷新' : '继续自动刷新';
+      btn.setAttribute('aria-pressed', state.logsAuto ? 'true' : 'false');
+      btn.title = state.logsAuto ? '暂停自动刷新（仍可手动刷新）' : '恢复每 2 秒自动刷新';
+    }
+    if (state.logsAuto) refreshActiveLogs(true);
+  }
+
+  function updateRawLogDom(logs) {
+    var pre = $('#log-stream');
+    if (!pre) { renderLogs(); return; }
+    var lines = logs.lines || [];
+    var has = !!(logs.exists && lines.length);
+    var atBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 48;
+    var oldTop = pre.scrollTop;
+    pre.textContent = lines.join('\n');
+    pre.hidden = !has;
+    pre.scrollTop = (state.logsAuto && atBottom) ? pre.scrollHeight : oldTop;
+    var empty = $('#log-empty');
+    if (empty) empty.hidden = has;
+    var foot = $('#log-stream-foot');
+    if (foot) foot.textContent = has
+      ? ('显示最近 ' + lines.length + ' 行（自动跟随最新日志，向上翻阅时不会跳回底部）')
+      : ('当前日志文件 ' + (logs.path || 'logs/claimer.log'));
+    updateLogHeaderLeaves();
+    var archives = logs.archives || [];
+    var archSig = archives.map(function (a) { return a.name + ':' + a.size; }).join(',');
+    var wrap = $('#log-archives-wrap');
+    if (wrap && wrap.dataset.archiveSig !== archSig) {
+      wrap.dataset.archiveSig = archSig;
+      setChildren(wrap, archiveNodes(logs));
+      var title = $('#log-archive-title');
+      if (title) title.textContent = '历史归档（' + archives.length + '）';
+    }
+  }
+
+  function refreshLogsLive(force) {
+    if (state.logsPolling) return Promise.resolve();
+    if (!force && !state.logsAuto) return Promise.resolve();
+    state.logsPolling = true;
+    return api('logs?lines=300').then(function (data) {
+      var oldSig = state.logsSig || '';
+      state.data.logs = data;
+      state.logsSig = logSignature(data);
+      state.logsLastFetch = Date.now();
+      if (state.tab === 'logs' && state.logsSeg === 'raw') {
+        if (!document.getElementById('log-stream')) renderLogs();
+        else if (force || state.logsSig !== oldSig) updateRawLogDom(data);
+        else updateLogHeaderLeaves();
+      }
+    }).catch(function (err) {
+      if (force) toast(err.message || '刷新日志失败', 'bad');
+    }).then(function () { state.logsPolling = false; });
+  }
+
+  function refreshJournalLive(force) {
+    if (state.journalPolling) return Promise.resolve();
+    if (!force && !state.logsAuto) return Promise.resolve();
+    state.journalPolling = true;
+    return api('journal/runs?limit=20').then(function (res) {
+      var oldSig = state.journalSig || '';
+      state.data.journalRuns = res;
+      return refreshSelectedJournal().then(function () {
+        state.journalSig = journalSignature();
+        state.logsLastFetch = Date.now();
+        if (state.tab === 'logs' && state.logsSeg === 'journal') {
+          if (!document.getElementById('logs-control-card') || force || state.journalSig !== oldSig) renderLogs();
+          else updateLogHeaderLeaves();
+        }
+      });
+    }).catch(function (err) {
+      if (force) toast(err.message || '刷新步骤日志失败', 'bad');
+    }).then(function () { state.journalPolling = false; });
+  }
+
+  function refreshActiveLogs(force) {
+    if (state.tab !== 'logs') {
+      if (state.tab === 'notify') loadTab('notify', false);
+      return Promise.resolve();
+    }
+    if (state.logsSeg === 'journal') return refreshJournalLive(force);
+    return refreshLogsLive(force);
+  }
+
+  function rotateLogs(btn) {
+    if (btn) btn.disabled = true;
+    api('logs/rotate', { method: 'POST', body: {} }).then(function (res) {
+      state.data.logs = res;
+      state.logsSig = logSignature(res);
+      state.logsLastFetch = Date.now();
+      toast(res.message || '日志已切割归档', 'ok', 5500);
+      renderLogs();
+    }).catch(function (err) {
+      toast(err.message || '切割日志失败', 'bad');
+    }).then(function () {
+      if (btn) btn.disabled = false;
+    });
   }
 
   function sendTestWebhook(btn) {
@@ -1854,6 +2125,14 @@
         el('span', { class: 'static-value', text: '自动' }))
     ));
 
+    // 日志与归档
+    out.push(el('h2', { class: 'list-section-header', text: '日志与归档' }));
+    out.push(el('div', { class: 'list' },
+      formRow('set-log-rotate', '日志切割周期（小时）', '纯日志到期自动归档到 logs/archive/ 并开始新文件（1–168）', numberInput('set-log-rotate', s.log_rotate_hours, 1, 168)),
+      formRow('set-log-keep', '归档保留份数', '历史归档超出后自动清理最旧的（1–100）', numberInput('set-log-keep', s.log_keep_files, 1, 100)),
+      formRow('set-journal-keep-days', '步骤截图日志保留天数', '每一步截图日志按天数清理；0 表示不按天数清理，仅按次数保留最近 30 次（0–365）', numberInput('set-journal-keep-days', s.journal_retention_days, 0, 365))
+    ));
+
     // Webhook Hub 通知渠道
     out.push(el('h2', { class: 'list-section-header', text: '通知渠道（Webhook Hub）' }));
     var hookInput = el('input', {
@@ -1977,6 +2256,9 @@
     claim_timeout: 'set-claim-timeout',
     page_timeout: 'set-page-timeout',
     library_cache_hours: 'set-library-cache',
+    log_rotate_hours: 'set-log-rotate',
+    log_keep_files: 'set-log-keep',
+    journal_retention_days: 'set-journal-keep-days',
     webhook_url: 'set-webhook',
     webhook_special_url: 'set-webhook-special'
   };
@@ -2054,6 +2336,9 @@
       claim_timeout: readNumber('set-claim-timeout'),
       page_timeout: readNumber('set-page-timeout'),
       library_cache_hours: readNumber('set-library-cache'),
+      log_rotate_hours: readNumber('set-log-rotate'),
+      log_keep_files: readNumber('set-log-keep'),
+      journal_retention_days: readNumber('set-journal-keep-days'),
       notify_success: isOn('set-notify-success'),
       notify_failure: isOn('set-notify-failure'),
       notify_login_lost: isOn('set-notify-login-lost'),
@@ -2090,6 +2375,7 @@
     if (document.hidden) return;
     if (state.runTimer) return;
     if (state.tab === 'settings') return;
+    if (state.tab === 'logs') return; // 日志页有自己的 2 秒实时刷新，避免整页重绘打断阅读
     if (document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
     loadTab(state.tab, true);
     if (state.tab !== 'free') {
@@ -2131,12 +2417,11 @@
     probeAccount(); // 进入页面先探测 Chrome 浏览器登录态；已登录且账号库缓存过期时顺带同步账号库
     setInterval(refreshSilently, REFRESH_MS);
     setInterval(tickCountdown, TICK_MS);
-    // 通知页正在运行领取时，每 3 秒刷新运行轨迹，实时看到每一步与截图
+    // 日志页实时刷新：纯日志每 2 秒拉取最新 300 行；每一步截图日志每 2 秒刷新最近运行与步骤
     setInterval(function () {
-      if (document.hidden || state.tab !== 'notify' || state.loading.notify) return;
-      var runs = (state.data.journalRuns && state.data.journalRuns.runs) || [];
-      if (runs.length && runs[0].running) loadTab('notify', true);
-    }, 3000);
+      if (document.hidden || state.tab !== 'logs') return;
+      refreshActiveLogs(false);
+    }, 2000);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initApp);

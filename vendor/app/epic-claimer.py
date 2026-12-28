@@ -41,7 +41,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, ProxyHandler, build_opener
 
 APP_NAME = "epic-claimer"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 
 # ---------------------------------------------------------------------------
 # 可被测试覆盖的 Epic 端点（保持模块级常量，便于单元测试替换为本地 mock 服务）
@@ -155,23 +155,166 @@ def truncate(text, limit=800):
 
 
 # ---------------------------------------------------------------------------
-# 日志
+# 日志（定时切割 / 归档 / 保留策略）
 # ---------------------------------------------------------------------------
+LOG_ROTATE_HOURS_DEFAULT = 24
+LOG_KEEP_FILES_DEFAULT = 14
+JOURNAL_RETENTION_DAYS_DEFAULT = 30
+
+
+def logs_dir(cfg):
+    return os.path.join(cfg.data_dir, "logs")
+
+
+def logs_archive_dir(cfg):
+    return os.path.join(logs_dir(cfg), "archive")
+
+
+def _log_archive_dir(log_path):
+    return os.path.join(os.path.dirname(log_path), "archive")
+
+
+def _log_meta_path_for(log_path):
+    return os.path.join(os.path.dirname(log_path), "maintenance.json")
+
+
+def _read_log_meta(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_log_meta(path, data):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def read_log_meta(cfg):
+    return _read_log_meta(os.path.join(logs_dir(cfg), "maintenance.json"))
+
+
+def _ts_iso(ts):
+    try:
+        return iso_local(datetime.fromtimestamp(float(ts)).astimezone())
+    except (OSError, OverflowError, TypeError, ValueError):
+        return ""
+
+
+def prune_log_archives(archive_dir, keep_files=LOG_KEEP_FILES_DEFAULT):
+    """只保留 archive/ 下最近 keep_files 份 claimer-*.log。"""
+    keep = max(1, int(keep_files or LOG_KEEP_FILES_DEFAULT))
+    try:
+        names = [n for n in os.listdir(archive_dir)
+                 if n.startswith("claimer-") and n.endswith(".log")
+                 and os.path.isfile(os.path.join(archive_dir, n))]
+    except OSError:
+        return 0
+    names.sort(reverse=True)
+    removed = 0
+    for name in names[keep:]:
+        try:
+            os.remove(os.path.join(archive_dir, name))
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def list_log_archives(cfg):
+    archive = os.path.join(logs_dir(cfg), "archive")
+    out = []
+    try:
+        names = [n for n in os.listdir(archive)
+                 if n.startswith("claimer-") and n.endswith(".log")
+                 and os.path.isfile(os.path.join(archive, n))]
+    except OSError:
+        return out
+    names.sort(reverse=True)
+    for name in names:
+        full = os.path.join(archive, name)
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        out.append({
+            "name": name,
+            "size": st.st_size,
+            "mtime": _ts_iso(st.st_mtime),
+            "mtime_ts": st.st_mtime,
+            "download_url": "",
+        })
+    return out
+
+
+def rotate_log_file(log_path, keep_files=LOG_KEEP_FILES_DEFAULT, reason="auto", stamp=None):
+    """把当前日志原子移动到 logs/archive/claimer-YYYYMMDD-HHMMSS.log，并清理超出保留份数的归档。"""
+    if not log_path or not os.path.isfile(log_path):
+        return None
+    try:
+        size = os.path.getsize(log_path)
+    except OSError:
+        return None
+    if size <= 0:
+        return None
+    archive = _log_archive_dir(log_path)
+    base = os.path.splitext(os.path.basename(log_path))[0] or "claimer"
+    name_stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
+    try:
+        os.makedirs(archive, exist_ok=True)
+        dest_name = f"{base}-{name_stamp}.log"
+        dest = os.path.join(archive, dest_name)
+        idx = 1
+        while os.path.exists(dest):
+            idx += 1
+            dest_name = f"{base}-{name_stamp}-{idx}.log"
+            dest = os.path.join(archive, dest_name)
+        os.replace(log_path, dest)
+        st = os.stat(dest)
+    except OSError:
+        return None
+    now = time.time()
+    meta_path = _log_meta_path_for(log_path)
+    meta = _read_log_meta(meta_path)
+    meta.update({
+        "last_rotate_ts": now,
+        "last_rotate_at": _ts_iso(now),
+        "last_rotate_reason": reason,
+        "last_archive": dest_name,
+    })
+    _write_log_meta(meta_path, meta)
+    removed = prune_log_archives(archive, keep_files)
+    return {
+        "name": dest_name,
+        "size": st.st_size,
+        "mtime": _ts_iso(st.st_mtime),
+        "mtime_ts": st.st_mtime,
+        "reason": reason,
+        "removed_archives": removed,
+    }
+
+
 class Logger:
-    def __init__(self, log_path=None, echo=True, max_bytes=2 * 1024 * 1024):
+    def __init__(self, log_path=None, echo=True, max_bytes=2 * 1024 * 1024, keep_files=LOG_KEEP_FILES_DEFAULT):
         self.log_path = log_path
         self.echo = echo
         self.max_bytes = max_bytes
+        self.keep_files = keep_files
 
     def _rotate(self):
         if not self.log_path:
             return
         try:
             if os.path.exists(self.log_path) and os.path.getsize(self.log_path) > self.max_bytes:
-                backup = self.log_path + ".1"
-                if os.path.exists(backup):
-                    os.remove(backup)
-                os.replace(self.log_path, backup)
+                rotate_log_file(self.log_path, keep_files=self.keep_files, reason="size")
         except OSError:
             pass
 
@@ -201,6 +344,56 @@ class Logger:
         self(msg, "ERROR")
 
 
+def maintain_logs(cfg, log=None):
+    """守护进程定期调用：到周期就切割 claimer.log，并按保留天数/次数清理步骤截图轨迹。"""
+    now_ts = time.time()
+    path = os.path.join(cfg.data_dir, "logs", "claimer.log")
+    meta_path = _log_meta_path_for(path)
+    meta = _read_log_meta(meta_path)
+    changed = False
+    hours = max(1, cfg.int("LOG_ROTATE_HOURS", LOG_ROTATE_HOURS_DEFAULT))
+    last = float(meta.get("last_rotate_ts") or 0)
+    if not last:
+        try:
+            last = os.path.getmtime(path) if os.path.isfile(path) else now_ts
+        except OSError:
+            last = now_ts
+        meta["last_rotate_ts"] = last
+        meta["last_rotate_at"] = _ts_iso(last)
+        changed = True
+    rotated = None
+    try:
+        due = now_ts - last >= hours * 3600
+    except TypeError:
+        due = False
+    if due:
+        rotated = rotate_log_file(path, keep_files=cfg.int("LOG_KEEP_FILES", LOG_KEEP_FILES_DEFAULT), reason="schedule")
+        if rotated:
+            if log:
+                log(f"运行日志已按计划切割归档：archive/{rotated['name']}（{rotated['size']} 字节，每 {hours} 小时切割，保留 {max(1, cfg.int('LOG_KEEP_FILES', LOG_KEEP_FILES_DEFAULT))} 份）")
+            meta = _read_log_meta(meta_path)
+        else:
+            # 到周期时当前日志不存在或为空：推进上次切割时间，避免随后第一条日志刚写入就被切走
+            meta["last_rotate_ts"] = now_ts
+            meta["last_rotate_at"] = _ts_iso(now_ts)
+            meta["last_rotate_reason"] = "empty"
+            changed = True
+    days = max(0, cfg.int("JOURNAL_RETENTION_DAYS", JOURNAL_RETENTION_DAYS_DEFAULT))
+    pruned = 0
+    try:
+        pruned = prune_journal_runs(journal_root(cfg), keep=JOURNAL_KEEP_RUNS, max_age_days=days, now_ts=now_ts)
+    except Exception:  # noqa: BLE001
+        pruned = 0
+    if pruned:
+        if log:
+            log(f"已清理过期步骤截图轨迹 {pruned} 次（最多保留最近 {JOURNAL_KEEP_RUNS} 次，单次最多 {JOURNAL_MAX_SHOTS} 张截图）")
+        meta.update({"last_prune_ts": now_ts, "last_prune_at": _ts_iso(now_ts), "last_pruned_count": pruned})
+        changed = True
+    if changed:
+        _write_log_meta(meta_path, meta)
+    return {"rotated": rotated, "pruned_journal": pruned, "meta": meta}
+
+
 # ---------------------------------------------------------------------------
 # 配置：环境变量 > 数据目录 epic-claimer.env > 默认值
 # ---------------------------------------------------------------------------
@@ -214,6 +407,9 @@ DEFAULTS = {
     "CLAIM_TIMEOUT": "75",                   # 点击下单后等待订单结果的秒数
     "PAGE_TIMEOUT": "45",                    # 打开页面 / 等待按钮出现的秒数
     "LIBRARY_CACHE_HOURS": "6",              # Epic 账号库（订单历史）缓存小时数；期间直接查缓存，减少重复探测；0 = 每次刷新
+    "LOG_ROTATE_HOURS": "24",                # 运行日志定时切割周期（小时）；到周期后归档到 logs/archive/
+    "LOG_KEEP_FILES": "14",                  # 日志归档最多保留份数
+    "JOURNAL_RETENTION_DAYS": "30",          # 每一步截图轨迹按天保留（同时最多 30 次）
     "MAX_CLAIMS_PER_RUN": "0",               # 单次最多尝试领取几个（0 = 不限）
     "WEBHOOK_URL": "",                       # 统一通知渠道：Webhook Hub 会话接收 URL（含 Token），留空则不发通知
     "WEBHOOK_SPECIAL_URL": "",               # 特殊渠道：登录丢失 / 无法访问等事件的独立接收 URL（额外发送）
@@ -2136,7 +2332,7 @@ class Journal:
 
     def click(self, page, action, target, x, y, message=None, after=True):
         """记录并执行一次坐标点击：先截点击前画面（带坐标/目标文案），点击后再截一张。"""
-        msg = message or f"点击「{target}」坐标 ({round(float(x))}, {round(float(y))})"
+        msg = message or f"点击「{target}」"
         self.step(action, msg, page=page, screenshot=True, click={"x": x, "y": y, "text": target})
         page.click_at(x, y)
         time.sleep(0.35)
@@ -2198,6 +2394,54 @@ def list_journal_runs(root, limit=30):
         if len(out) >= max(1, int(limit or 30)):
             break
     return out
+
+
+def prune_journal_runs(root, keep=JOURNAL_KEEP_RUNS, max_age_days=JOURNAL_RETENTION_DAYS_DEFAULT, now_ts=None):
+    """清理过旧的运行轨迹目录：超过 keep 次，或早于 max_age_days 天（0 表示不按天限制）。返回清理数量。"""
+    if not os.path.isdir(root):
+        return 0
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    try:
+        names = sorted((d for d in os.listdir(root)
+                        if os.path.isdir(os.path.join(root, d)) and _safe_run_id(d)), reverse=True)
+    except OSError:
+        return 0
+    keep = max(1, int(keep or JOURNAL_KEEP_RUNS))
+    cutoff = now_ts - max(0, int(max_age_days or 0)) * 86400 if max_age_days else 0
+    removed = 0
+    for idx, name in enumerate(names):
+        dpath = os.path.join(root, name)
+        beyond_keep = idx >= keep
+        aged = False
+        running = False
+        started_ts = 0.0
+        jp = os.path.join(dpath, "journal.json")
+        try:
+            with open(jp, "r", encoding="utf-8") as fh:
+                jd = json.load(fh)
+            if jd.get("status") == "running":
+                running = True
+            raw = jd.get("started_at") or ""
+            if raw:
+                try:
+                    started_ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    started_ts = 0.0
+        except (OSError, ValueError):
+            jd = None
+        if cutoff:
+            if not started_ts:
+                try:
+                    started_ts = os.path.getmtime(jp) if os.path.isfile(jp) else os.path.getmtime(dpath)
+                except OSError:
+                    started_ts = 0.0
+            aged = started_ts > 0 and started_ts < cutoff
+        # 正在运行的轨迹始终保留，避免清理掉当前任务正在写入的步骤与截图
+        if running or (not beyond_keep and not aged):
+            continue
+        shutil.rmtree(dpath, ignore_errors=True)
+        removed += 1
+    return removed
 
 
 def load_journal(root, run_id):
@@ -3089,6 +3333,11 @@ def compute_next_scheduled(now, run_times):
 def daemon_loop(cfg, log, runner=None):
     runner = runner or Runner(cfg, log)
     log(f"守护进程启动（{APP_NAME} {APP_VERSION}），CDP={cdp_base()}，数据目录={cfg.data_dir}")
+    try:
+        maintain_logs(cfg, log)
+    except Exception as exc:  # noqa: BLE001
+        log(f"日志维护（切割/清理）失败（忽略并继续）: {exc}", "WARN")
+    last_log_maint = time.time()
     state_path = os.path.join(cfg.data_dir, "state.json")
     state = State.load(state_path)
     run_times = cfg.run_times()
@@ -3113,6 +3362,13 @@ def daemon_loop(cfg, log, runner=None):
             runner.wake.clear()
             state = State.load(state_path)
             now_ts = time.time()
+            # 日志定时切割与轨迹清理：每分钟检查一次（达到 LOG_ROTATE_HOURS 就归档并保留 LOG_KEEP_FILES 份）
+            if now_ts - last_log_maint >= 60:
+                last_log_maint = now_ts
+                try:
+                    maintain_logs(cfg, log)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"日志维护（切割/清理）失败（忽略并继续）: {exc}", "WARN")
             # 心跳：按 HEARTBEAT_INTERVAL_MIN 定时发往统一渠道（Webhook Hub 用「超时没心跳」判断失联）
             try:
                 maybe_send_heartbeat(cfg, state, log, runner)
@@ -3233,7 +3489,8 @@ def main(argv=None):
     os.makedirs(data_dir, exist_ok=True)
     cfg = Config.load(data_dir)
     configure_cdp(cfg)
-    log = Logger(log_path=os.path.join(data_dir, "logs", "claimer.log"), echo=not args.daemon)
+    log = Logger(log_path=os.path.join(data_dir, "logs", "claimer.log"), echo=not args.daemon,
+                 keep_files=cfg.int("LOG_KEEP_FILES", LOG_KEEP_FILES_DEFAULT))
     state_path = os.path.join(data_dir, "state.json")
 
     if args.status:

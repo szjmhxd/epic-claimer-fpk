@@ -309,6 +309,9 @@ class WebContext:
             "webhook_special_masked": self.epic.mask_secret(special),
             "cdp_base": self.epic.cdp_base(),
             "library_cache_hours": max(0, cfg.int("LIBRARY_CACHE_HOURS", 6)),
+            "log_rotate_hours": max(1, cfg.int("LOG_ROTATE_HOURS", 24)),
+            "log_keep_files": max(1, cfg.int("LOG_KEEP_FILES", 14)),
+            "journal_retention_days": max(0, cfg.int("JOURNAL_RETENTION_DAYS", 30)),
             "country": cfg.get("COUNTRY", "CN"),
             "locale": cfg.get("LOCALE", "zh-CN"),
         }
@@ -768,23 +771,102 @@ class WebContext:
             "recent_failures": recent_failures,
         }
 
+    def logs_rotation_view(self):
+        epic = self.epic
+        meta = epic.read_log_meta(self.cfg)
+        hours = max(1, self.cfg.int("LOG_ROTATE_HOURS", epic.LOG_ROTATE_HOURS_DEFAULT))
+        keep = max(1, self.cfg.int("LOG_KEEP_FILES", epic.LOG_KEEP_FILES_DEFAULT))
+        path = self.logs_file_path()
+        last_ts = float(meta.get("last_rotate_ts") or 0)
+        if not last_ts:
+            try:
+                last_ts = os.path.getmtime(path) if os.path.isfile(path) else time.time()
+            except OSError:
+                last_ts = time.time()
+        next_ts = last_ts + hours * 3600
+        return {
+            "rotate_hours": hours,
+            "keep_files": keep,
+            "journal_retention_days": max(0, self.cfg.int("JOURNAL_RETENTION_DAYS", epic.JOURNAL_RETENTION_DAYS_DEFAULT)),
+            "journal_keep_runs": epic.JOURNAL_KEEP_RUNS,
+            "last_rotate_ts": last_ts,
+            "last_rotate_at": meta.get("last_rotate_at") or _iso(last_ts) or "",
+            "last_rotate_reason": meta.get("last_rotate_reason") or "",
+            "last_archive": meta.get("last_archive") or "",
+            "next_rotate_ts": next_ts,
+            "next_rotate_at": _iso(next_ts) or "",
+            "last_prune_at": meta.get("last_prune_at") or "",
+        }
+
     def api_logs(self, lines=80):
         try:
-            lines = max(1, min(300, int(lines)))
+            lines = max(1, min(500, int(lines)))
         except (TypeError, ValueError):
             lines = 80
         path = os.path.join(self.cfg.data_dir, "logs", "claimer.log")
+        rotation = self.logs_rotation_view()
+        archives = self.epic.list_log_archives(self.cfg)
+        for a in archives:
+            a["download_url"] = "api/logs/archive?name=" + quote(a.get("name") or "")
+        base = {
+            "ok": True,
+            "path": path,
+            "exists": False,
+            "lines": [],
+            "size": 0,
+            "mtime": "",
+            "mtime_ts": 0,
+            "updated_at": "",
+            "rotation": rotation,
+            "archives": archives,
+            "archive_count": len(archives),
+        }
         if not os.path.exists(path):
-            return {"ok": True, "exists": False, "path": path, "lines": []}
+            return base
         try:
-            size = os.path.getsize(path)
+            st = os.stat(path)
             with open(path, "rb") as fh:
-                fh.seek(max(0, size - 96 * 1024))
+                fh.seek(max(0, st.st_size - 192 * 1024))
                 raw = fh.read().decode("utf-8", "replace")
             out = raw.splitlines()[-lines:]
-            return {"ok": True, "exists": True, "path": path, "lines": out}
+            base.update({
+                "exists": True,
+                "lines": out,
+                "size": st.st_size,
+                "mtime": _iso(st.st_mtime),
+                "mtime_ts": st.st_mtime,
+                "updated_at": _iso(st.st_mtime) or "",
+            })
+            return base
         except OSError as exc:
-            return {"ok": False, "error": str(exc), "path": path, "lines": []}
+            return dict(base, ok=False, error=str(exc))
+
+    def api_log_rotate(self):
+        """手动把当前 claimer.log 切割到 logs/archive/，按 LOG_KEEP_FILES 清理旧归档。"""
+        path = self.logs_file_path()
+        keep = max(1, self.cfg.int("LOG_KEEP_FILES", self.epic.LOG_KEEP_FILES_DEFAULT))
+        res = self.epic.rotate_log_file(path, keep_files=keep, reason="manual")
+        if not res:
+            return 400, {"ok": False, "message": "当前没有可切割的日志（日志文件为空或还不存在）"}
+        self.log(f"运行日志已手动切割归档：archive/{res['name']}（{res['size']} 字节，保留最近 {keep} 份）")
+        data = self.api_logs(300)
+        data.update({
+            "ok": True,
+            "rotated": res,
+            "message": f"已切割并归档为 {res['name']}，新日志已重新开始记录",
+        })
+        return 200, data
+
+    def log_archive_file(self, name):
+        """校验并返回 logs/archive/claimer-*.log 的下载信息。"""
+        base = os.path.basename(str(name or "").strip())
+        if not base or base != str(name or "").strip() or not base.startswith("claimer-") or not base.endswith(".log"):
+            return None
+        archive = os.path.realpath(self.epic.logs_archive_dir(self.cfg))
+        full = os.path.realpath(os.path.join(archive, base))
+        if os.path.dirname(full) != archive or not os.path.isfile(full):
+            return None
+        return full, "text/plain; charset=utf-8", base
 
     def debug_dir(self):
         return os.path.join(self.cfg.data_dir, "debug")
@@ -875,6 +957,9 @@ class WebContext:
         int_field("claim_timeout", "CLAIM_TIMEOUT", 20, 600, "下单等待超时（秒）")
         int_field("page_timeout", "PAGE_TIMEOUT", 10, 300, "页面加载超时（秒）")
         int_field("library_cache_hours", "LIBRARY_CACHE_HOURS", 0, 168, "账号库缓存时长（小时）")
+        int_field("log_rotate_hours", "LOG_ROTATE_HOURS", 1, 168, "日志切割周期（小时）")
+        int_field("log_keep_files", "LOG_KEEP_FILES", 1, 100, "日志归档保留份数")
+        int_field("journal_retention_days", "JOURNAL_RETENTION_DAYS", 0, 365, "步骤轨迹保留天数")
         bool_fields = (
             ("notify_success", "NOTIFY_SUCCESS", "领取成功通知"),
             ("notify_failure", "NOTIFY_FAILURE", "领取失败通知"),
@@ -1228,6 +1313,12 @@ def make_handler(ctx):
                             return self._json(404, {"ok": False, "error": "not found", "message": "日志文件还不存在"})
                         return self._serve_file(full, "text/plain; charset=utf-8", download_name="claimer.log",
                                                 inline=False, head_only=head_only)
+                    if path == "/api/logs/archive":
+                        found = ctx.log_archive_file((qs.get("name") or [""])[0])
+                        if not found:
+                            return self._json(404, {"ok": False, "error": "not found", "message": "日志归档不存在"})
+                        full, ctype, name = found
+                        return self._serve_file(full, ctype, download_name=name, inline=False, head_only=head_only)
                     if path == "/api/overview":
                         return self._json(200, ctx.api_overview())
                     if path == "/api/history/free":
@@ -1271,6 +1362,9 @@ def make_handler(ctx):
                         return self._json(code, payload)
                     if path == "/api/agent-keys":
                         code, payload = ctx.api_agent_key_create(body)
+                        return self._json(code, payload)
+                    if path == "/api/logs/rotate":
+                        code, payload = ctx.api_log_rotate()
                         return self._json(code, payload)
                     if path == "/api/agent-keys/revoke":
                         code, payload = ctx.api_agent_key_revoke(body)

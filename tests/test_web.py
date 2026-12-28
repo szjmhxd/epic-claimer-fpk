@@ -562,6 +562,67 @@ class WebTests(BaseWebTest):
         self.assertEqual(code, 409)
         self.assertIn("正在运行", data["message"])
 
+    def test_13_log_rotation_api(self):
+        # 没有日志时手动切割返回 400
+        code, data = self.post_json("/api/logs/rotate", {})
+        self.assertEqual(code, 400)
+        self.assertFalse(data["ok"])
+
+        log_path = os.path.join(self.cfg.data_dir, "logs", "claimer.log")
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("line-a\nline-b\nline-c\n")
+
+        code, data = self.get_json("/api/logs?lines=2")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["lines"], ["line-b", "line-c"])
+        rot = data["rotation"]
+        self.assertIn("rotate_hours", rot)
+        self.assertIn("next_rotate_at", rot)
+        self.assertIn("journal_retention_days", rot)
+        self.assertIsInstance(data["archives"], list)
+        self.assertEqual(data["archive_count"], len(data["archives"]))
+
+        code, data = self.post_json("/api/logs/rotate", {})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["rotated"]["reason"], "manual")
+        name = data["rotated"]["name"]
+        self.assertTrue(name.startswith("claimer-"))
+        self.assertIn(name, [a["name"] for a in data["archives"]])
+        self.assertTrue(any(a["download_url"].startswith("api/logs/archive?name=") for a in data["archives"]))
+        self.assertFalse(os.path.exists(log_path))
+
+        code, headers, body = self.request("/api/logs/archive?name=" + name)
+        self.assertEqual(code, 200)
+        self.assertIn("text/plain", headers.get("Content-Type", ""))
+        self.assertIn("attachment", headers.get("Content-Disposition", ""))
+        self.assertEqual(body.decode("utf-8"), "line-a\nline-b\nline-c\n")
+
+        # 非 claimer-*.log 或目录穿越一律 404
+        for bad in ("..%2Fclaimer.log", "..%2F..%2Fepic-claimer.env", "evil.log", ""):
+            code, _, _ = self.request("/api/logs/archive?name=" + bad)
+            self.assertEqual(code, 404, bad)
+
+        # 设置日志切割周期/保留份数/轨迹保留天数
+        code, data = self.post_json("/api/settings", {"log_rotate_hours": 0, "log_keep_files": 200, "journal_retention_days": 999})
+        self.assertEqual(code, 400)
+        self.assertEqual(set(data["errors"].keys()), {"log_rotate_hours", "log_keep_files", "journal_retention_days"})
+        code, data = self.post_json("/api/settings", {"log_rotate_hours": 12, "log_keep_files": 7, "journal_retention_days": 14})
+        self.assertEqual(code, 200, data)
+        s = data["settings"]
+        self.assertEqual(s["log_rotate_hours"], 12)
+        self.assertEqual(s["log_keep_files"], 7)
+        self.assertEqual(s["journal_retention_days"], 14)
+
+        # 清理归档，避免影响其他用例
+        archive = os.path.join(self.cfg.data_dir, "logs", "archive")
+        if os.path.isdir(archive):
+            for n in os.listdir(archive):
+                os.remove(os.path.join(archive, n))
+        if os.path.exists(log_path):
+            os.remove(log_path)
+
     def test_11_gateway_base_from_env(self):
         # 若飞牛网关把前缀剥掉后再转发，服务器仍可通过启动脚本导出的 EPIC_BASE_PATH 注入正确 <base>
         with mock.patch.dict(os.environ, {"EPIC_BASE_PATH": "/app/epic-claimer"}):
@@ -720,6 +781,90 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(len(n["recent"]), 1)
             self.assertEqual(n["last_run"]["status"], "api_error")
             self.assertTrue(ctx.api_history_claimed()["total"] == 1)
+
+
+class LogRotationTests(unittest.TestCase):
+    def test_rotate_log_file_moves_and_prunes(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = epic.Config.load(d)
+            logs = os.path.join(d, "logs")
+            archive = os.path.join(logs, "archive")
+            os.makedirs(archive, exist_ok=True)
+            for old in ("claimer-20260101-000000.log", "claimer-20260102-000000.log"):
+                with open(os.path.join(archive, old), "w", encoding="utf-8") as fh:
+                    fh.write(old + "\n")
+            path = os.path.join(logs, "claimer.log")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("line1\nline2\n")
+            res = epic.rotate_log_file(path, keep_files=2, reason="manual", stamp="20260103-010203")
+            self.assertIsNotNone(res)
+            self.assertEqual(res["name"], "claimer-20260103-010203.log")
+            self.assertEqual(res["reason"], "manual")
+            self.assertEqual(res["removed_archives"], 1)
+            self.assertFalse(os.path.exists(path))
+            names = sorted(os.listdir(archive))
+            self.assertEqual(names, ["claimer-20260102-000000.log", "claimer-20260103-010203.log"])
+            with open(os.path.join(archive, "claimer-20260103-010203.log"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "line1\nline2\n")
+            meta = epic.read_log_meta(cfg)
+            self.assertEqual(meta["last_rotate_reason"], "manual")
+            self.assertEqual(meta["last_archive"], "claimer-20260103-010203.log")
+            # 空文件或不存在返回 None
+            self.assertIsNone(epic.rotate_log_file(path, keep_files=2))
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("")
+            self.assertIsNone(epic.rotate_log_file(path, keep_files=2))
+
+    def test_maintain_logs_due_rotates_and_empty_advances(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = os.path.join(d, "epic-claimer.env")
+            with open(env, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("LOG_ROTATE_HOURS=1\nLOG_KEEP_FILES=3\nJOURNAL_RETENTION_DAYS=30\n")
+            cfg = epic.Config.load(d)
+            logs = os.path.join(d, "logs")
+            os.makedirs(logs, exist_ok=True)
+            path = os.path.join(logs, "claimer.log")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("old line\n")
+            old_ts = time.time() - 7200
+            epic._write_log_meta(os.path.join(logs, "maintenance.json"), {"last_rotate_ts": old_ts, "last_rotate_at": epic._ts_iso(old_ts)})
+            out = epic.maintain_logs(cfg, None)
+            self.assertIsNotNone(out["rotated"])
+            self.assertEqual(out["rotated"]["reason"], "schedule")
+            self.assertFalse(os.path.exists(path))
+
+            # 日志为空/不存在时到周期只推进上次切割时间，避免随后第一条日志立即被切走
+            epic._write_log_meta(os.path.join(logs, "maintenance.json"), {"last_rotate_ts": old_ts, "last_rotate_at": epic._ts_iso(old_ts)})
+            out2 = epic.maintain_logs(cfg, None)
+            self.assertIsNone(out2["rotated"])
+            meta = epic.read_log_meta(cfg)
+            self.assertGreater(meta["last_rotate_ts"], old_ts + 3600)
+            self.assertEqual(meta["last_rotate_reason"], "empty")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("fresh line\n")
+            out3 = epic.maintain_logs(cfg, None)
+            self.assertIsNone(out3["rotated"])
+            self.assertTrue(os.path.isfile(path))
+
+    def test_prune_journal_runs_by_age_and_keep(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "journal")
+            now_ts = time.time()
+            def make_run(run_id, started_ts, status="done"):
+                rdir = os.path.join(root, run_id)
+                os.makedirs(rdir, exist_ok=True)
+                with open(os.path.join(rdir, "journal.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"id": run_id, "status": status, "started_at": epic._ts_iso(started_ts)}, fh)
+            make_run("20261118-000000-old", now_ts - 40 * 86400)
+            make_run("20261223-000000-mid", now_ts - 5 * 86400)
+            make_run("20261227-000000-new", now_ts - 86400)
+            make_run("20261118-000001-running", now_ts - 40 * 86400, status="running")
+            self.assertEqual(epic.prune_journal_runs(root, keep=2, max_age_days=30, now_ts=now_ts), 1)
+            self.assertEqual(sorted(os.listdir(root)), ["20261118-000001-running", "20261223-000000-mid", "20261227-000000-new"])
+            # max_age_days=0 只按次数保留（运行中的旧任务仍跳过）
+            make_run("20260101-000000-old2", now_ts - 400 * 86400)
+            self.assertEqual(epic.prune_journal_runs(root, keep=2, max_age_days=0, now_ts=now_ts), 1)
+            self.assertEqual(sorted(os.listdir(root)), ["20261118-000001-running", "20261223-000000-mid", "20261227-000000-new"])
 
 
 class LibraryWebTests(unittest.TestCase):

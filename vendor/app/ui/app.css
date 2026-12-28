@@ -696,6 +696,30 @@ a { color: var(--accent-text); }
   -webkit-overflow-scrolling: touch;
 }
 
+/* ---------- 日志页（纯日志 / 每一步截图日志） ---------- */
+.logs-control-card { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4); }
+.logs-control-card .form-hint { margin-top: 0; }
+.log-live-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--space-2); }
+.log-live-dot { width: 8px; height: 8px; border-radius: var(--radius-pill); background: var(--ok-text); flex-shrink: 0; }
+.log-live-dot.is-paused { background: var(--warn-text); }
+.log-live-text { font-size: var(--text-subhead); line-height: 20px; font-weight: 600; color: var(--label); }
+.log-updated-text { font-size: var(--text-footnote); line-height: 18px; color: var(--label-2); }
+.log-updated-text + .log-updated-text::before { content: "·"; margin-right: 6px; color: var(--label-2); }
+.log-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
+.log-actions .btn { min-height: 36px; padding: 0 var(--space-3); font-size: var(--text-footnote); }
+.log-stream { min-height: 220px; max-height: min(56vh, 520px); margin-top: 0; }
+.log-stream[hidden] { display: none; }
+#log-empty { margin-top: 0; }
+#log-archives-wrap { margin-bottom: var(--space-4); }
+.log-archive-row { align-items: center; border-radius: var(--radius-md); }
+.log-archive-row .row-main { min-width: 0; }
+.log-archive-row .btn { min-height: 36px; padding: 0 var(--space-3); font-size: var(--text-footnote); flex-shrink: 0; text-decoration: none; }
+@media (max-width: 640px) {
+  .log-actions .btn { min-height: 44px; flex: 1 1 calc(50% - var(--space-2)); justify-content: center; }
+  .log-stream { max-height: 52vh; min-height: 180px; }
+  .log-archive-row .btn { min-height: 44px; }
+}
+
 /* ---------- 结果行 ---------- */
 .result-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); padding: 11px var(--space-4); position: relative; }
 .result-row + .result-row::before { content: ""; position: absolute; top: 0; left: var(--space-4); right: 0; height: 0.5px; background: var(--separator); }

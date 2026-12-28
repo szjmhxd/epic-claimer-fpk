@@ -1,6 +1,6 @@
 # Epic 免费游戏领取（epic-claimer）for 飞牛 fnOS
 
-原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（与「摄像头回放台」「飞牛小管家」一样接入**飞牛统一网关**：管理界面只走 Unix Socket、**不监听页面 TCP 端口、不需要访问令牌**，登录态由飞牛统一校验；桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面打开」可在浏览器新标签页独立打开）。进入页面会自动探测飞牛 Chrome 浏览器 CDP 与 Epic 登录态并展示登录指引，登录正常时读取 Epic 账号订单历史核对当前 / 历史免费游戏是否已在库并缓存到 `library.json`（减少重复探测）；另带每次运行的**步骤轨迹日志与逐步截图**，以及可选的 **Agent API 临时高权限 Key**（仅存在有效 Key 时监听 `8640` 端口，供 Agent 实时监控状态、轨迹、截图并触发领取），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
+原生 fnOS 服务应用（`.fpk`）：自动领取 Epic Games 商店每周 / 每日限免游戏，**不依赖 Docker、不内置浏览器**，自带 Apple 风格的**图形化管理界面**（与「摄像头回放台」「飞牛小管家」一样接入**飞牛统一网关**：管理界面只走 Unix Socket、**不监听页面 TCP 端口、不需要访问令牌**，登录态由飞牛统一校验；桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面打开」可在浏览器新标签页独立打开）。进入页面会自动探测飞牛 Chrome 浏览器 CDP 与 Epic 登录态并展示登录指引，登录正常时读取 Epic 账号订单历史核对当前 / 历史免费游戏是否已在库并缓存到 `library.json`（减少重复探测）；另带每次运行的**步骤轨迹日志与逐步截图**和独立的**日志**页（纯日志 / 每一步截图日志，每 2 秒实时刷新、可暂停、手动切割与历史归档下载），以及可选的 **Agent API 临时高权限 Key**（仅存在有效 Key 时监听 `8640` 端口，供 Agent 实时监控状态、轨迹、截图并触发领取），通知按事件拆分（领取成功 / 领取失败 / 登录丢失 / 无法访问）并通过 **Webhook Hub** 推送，另带**定时心跳**做失联监测。
 
 > 核心思路：Epic 公开的免费游戏接口拿列表 → 通过 CDP 复用飞牛应用中心「Chrome 浏览器」（fygo-browser）里**已登录的 Epic 会话** → 打开官方 0 元结算页点击「下订单 / Place Order」→ 轮询订单结果 → 失败写日志并发 Webhook Hub 通知。
 
@@ -22,8 +22,9 @@
 | --- | --- |
 | **免费** | 顶部**账号卡**：**浏览器登录状态**（已登录 Epic / 未登录 Epic / 被安全验证 / 浏览器不可达，含检测时间、耗时与登录指引，未登录时给出步骤并可点「重新检测登录」自动探测）与 **Epic 账号库（免费游戏核对）**（显示上次同步时间、条目数、缓存小时数、来源与错误，可点「刷新账号库」）；当前限免卡片（封面、**是否已领取 / 已在库**、状态来源、失败原因、**免费时间窗口与剩余倒计时 + 剩余进度条**、在 Epic 查看）、**即将免费**列表、下次自动检查时间与失败重试时间；工具栏 **立即领取**（手动触发守护进程执行并自动刷新结果） |
 | **历史** | 顶部**游戏库价值卡**（已领取免费游戏估值、已领取 / 全部数量、历史赠送总价值，按 Epic 美区原价参考）；三个分段：**免费记录**（历史免费场次，含历史状态与「Epic 账号库已确认 / 账号库未找到」，筛选名称）、**在库中**（Epic 账号库订单历史 + 本软件领取记录，合并同款重复订单，按**实际入库时间**倒序，支持按名称搜索、按来源筛选，标注「入库于 / 领取于」与美区原价）、**Epic 送过**（内置 Epic 历史赠送 PC 游戏清单，标记是否已领取与入库时间，支持搜索、按领取状态筛选、按赠送日期 / 原价 / 名称排序）；顶部显示账号库核对进度与上次同步时间 |
-| **通知** | 统一 / 特殊 Webhook 渠道状态、**四类事件**（领取成功 / 领取失败 / 登录丢失 / 无法访问）的统一开关与特殊渠道开关、**心跳状态**（上次成功、下次时间、次数、失败原因）、按事件**发送测试通知**、上次运行结果（逐游戏状态与失败原因）、**通知记录**（含渠道：统一 / 特殊）、**运行轨迹与截图**（最近 10 次运行可切换，逐步查看动作 / 耗时 / 消息 / 点击坐标与目标文案 / 页面 URL / 截图缩略图 / 页面文本，可下载 `journal.json`；运行中每 3 秒自动刷新）、**运行日志**（最近 120 行 + 下载完整 `claimer.log`）、**失败截图与页面快照**（领取失败 / 登录丢失 / 安全验证 / 异常时自动保存的 PNG 截图与 txt，可在线预览、查看原图、下载，自动保留最新 80 个） |
-| **设置** | **Epic 登录态导入**（从 Ego / Chrome 导出的 `epic-cookies.json` 替换飞牛 Chrome 浏览器的 Epic 登录态并自动验证）、在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、**统一 Webhook URL** 与**特殊 Webhook URL**（各自可清除、留空不改）、**事件独立开关**（领取成功 / 领取失败 / 登录丢失 / 无法访问，及登录丢失 / 无法访问是否走特殊渠道）、**心跳开关与间隔**、通知冷却、**账号库缓存小时数**（`LIBRARY_CACHE_HOURS`，默认 6，0 表示每次刷新）、**Agent API 高权限密钥**（生成带有效期的临时 Key、一次性明文复制、查看 / 吊销 Key 与监听状态） —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
+| **通知** | 统一 / 特殊 Webhook 渠道状态、**四类事件**（领取成功 / 领取失败 / 登录丢失 / 无法访问）的统一开关与特殊渠道开关、**心跳状态**（上次成功、下次时间、次数、失败原因）、按事件**发送测试通知**、上次运行结果（逐游戏状态与失败原因）、**通知记录**（含渠道：统一 / 特殊）、**失败截图与页面快照**（领取失败 / 登录丢失 / 安全验证 / 异常时自动保存的 PNG 截图与 txt，可在线预览、查看原图、下载，自动保留最新 80 个）；运行日志与运行轨迹已移到独立的「日志」页（本页保留下载入口卡片） |
+| **日志** | 分段切换 **纯日志** / **每一步截图日志**，每 2 秒自动刷新（标签页不可见时暂停轮询，可手动暂停 / 继续）：**纯日志** 显示最近 300 行、跟随最新日志且向上翻阅不跳回底部，支持手动刷新、立即切割、下载当前日志，显示日志大小 / 行数 / 切割周期 / 上次与下次归档时间，并列出 `logs/archive/` 历史归档（可逐份下载）；**每一步截图日志** 显示最近 20 次运行，可切换查看每步耗时、动作、点击坐标与按钮文案、页面地址、截图缩略图与页面文本摘要，可下载 `journal.json`，运行中每 2 秒自动刷新 |
+| **设置** | **Epic 登录态导入**（从 Ego / Chrome 导出的 `epic-cookies.json` 替换飞牛 Chrome 浏览器的 Epic 登录态并自动验证）、在线修改**定时任务时间**（每日检查时间、接下来 5 次运行时间、失败重试间隔）、超时、试运行、**日志与归档**（日志切割周期、归档保留份数、步骤截图日志保留天数）、**统一 Webhook URL** 与**特殊 Webhook URL**（各自可清除、留空不改）、**事件独立开关**（领取成功 / 领取失败 / 登录丢失 / 无法访问，及登录丢失 / 无法访问是否走特殊渠道）、**心跳开关与间隔**、通知冷却、**账号库缓存小时数**（`LIBRARY_CACHE_HOURS`，默认 6，0 表示每次刷新）、**Agent API 高权限密钥**（生成带有效期的临时 Key、一次性明文复制、查看 / 吊销 Key 与监听状态） —— 保存后写入 `epic-claimer.env` 并立即生效，无需重启 |
 
 | 浅色 · 宽屏 | 深色 · 宽屏 |
 | --- | --- |
@@ -34,10 +35,12 @@
 | ![历史在库中-手机深色](docs/screenshots/history-library-mobile-dark.png) | ![历史 Epic 送过-手机深色](docs/screenshots/history-giveaways-mobile-dark.png) |
 | **通知页** | **设置页（深色）** |
 | ![通知页](docs/screenshots/notify-desktop-light.png) | ![设置页](docs/screenshots/settings-desktop-dark.png) |
-| **运行轨迹与截图（通知页）** | **Agent API 高权限密钥（设置页）** |
-| ![运行轨迹-浅色](docs/screenshots/journal-desktop-light.png) ![运行轨迹-手机深色](docs/screenshots/journal-mobile-dark.png) | ![Agent Key-深色](docs/screenshots/agent-keys-desktop-dark.png) ![Agent Key-手机浅色](docs/screenshots/agent-keys-mobile-light.png) |
-| **登录状态与 Epic 账号库（免费页）** | **账号库核对与未登录指引（手机）** |
-| ![账号卡-桌面浅色](docs/screenshots/account-free-desktop-light.png) ![账号卡-手机深色](docs/screenshots/account-free-mobile-dark.png) | ![历史页账号库核对](docs/screenshots/account-history-desktop-light.png) ![未登录指引](docs/screenshots/account-login-required-mobile-light.png) |
+| **日志 · 纯日志** | **日志 · 每一步截图日志** |
+| ![日志纯日志-浅色](docs/screenshots/logs-raw-desktop-light.png) ![日志纯日志-手机深色](docs/screenshots/logs-raw-mobile-dark.png) | ![步骤截图日志-浅色](docs/screenshots/logs-journal-desktop-light.png) ![步骤截图日志-手机深色](docs/screenshots/logs-journal-mobile-dark.png) |
+| **Agent API 高权限密钥（设置页）** | **登录状态与 Epic 账号库（免费页）** |
+| ![Agent Key-深色](docs/screenshots/agent-keys-desktop-dark.png) ![Agent Key-手机浅色](docs/screenshots/agent-keys-mobile-light.png) | ![账号卡-桌面浅色](docs/screenshots/account-free-desktop-light.png) ![账号卡-手机深色](docs/screenshots/account-free-mobile-dark.png) |
+| **账号库核对与未登录指引（历史 / 手机）** | |
+| ![历史页账号库核对](docs/screenshots/account-history-desktop-light.png) ![未登录指引](docs/screenshots/account-login-required-mobile-light.png) | |
 
 ## 功能特性
 
@@ -50,7 +53,7 @@
 - **Epic 赠送历史与游戏库价值**：内置 Epic 历史赠送 PC 游戏快照（`vendor/app/data/epic-giveaways.json`，由 `scripts/build-giveaway-catalog.py` 合并 `josephmate/EpicFreeGamesList` 赠送记录与 Epic Games Launcher GraphQL 美区原价生成，当前 653 款、597 款有原价），运行时离线可用；「历史 → 在库中」按实际入库时间倒序并合并同款重复订单，支持搜索与按来源筛选，显示每款游戏美区原价；「历史 → Epic 送过」逐款标记是否已领取、入库时间与价格，支持搜索、领取状态筛选与按赠送日期 / 原价 / 名称排序；顶部价值卡汇总「已领取免费游戏估值」与「历史赠送总价值」。原价与赠送清单均为公开数据参考，未收录原价的游戏不计入估值。
 - **结算页安全验证识别**：结算页点击后若弹出 hCaptcha / Cloudflare Turnstile / reCAPTCHA 等跨域 iframe 人机验证，会立刻记为「下单后遇到安全验证 / 人机校验」（被安全验证拦截）并保存失败截图，不再误报等待订单超时或重复点击；人机验证需在飞牛「Chrome 浏览器」里手动完成一次。
 - **失败与事件可观测**：失败原因分类（浏览器 CDP 不可达 / 未登录 / 被安全验证拦截 / 结算页未找到下单按钮 / 验证码 / 下单超时 / 接口失败 / 脚本异常），失败时把页面**文本快照 + PNG 截图**落到 `debug/`（`*-login.png` / `*-security.png` / `*-fail.png` / `*-exception.png`），界面「通知」页可直接预览与下载，同时把结构化消息发给 Webhook Hub。
-- **运行轨迹与逐步截图**：每次运行（定时 / 手动 / CLI）生成 `journal/<run_id>/journal.json` + 步骤 PNG，记录做了什么、点击坐标与按钮文案、当时页面 URL / 标题 / 文本摘要、截图与失败级别；通知页可切换查看并下载 JSON，Agent API 可实时轮询。自动保留最近 30 次、每次最多 40 张截图。
+- **运行轨迹与逐步截图**：每次运行（定时 / 手动 / CLI）生成 `journal/<run_id>/journal.json` + 步骤 PNG，记录做了什么、点击坐标与按钮文案、当时页面 URL / 标题 / 文本摘要、截图与失败级别；独立「日志」页可实时查看、切换最近 20 次运行并下载 JSON，Agent API 也可实时轮询。默认按 30 天 / 最多 30 次清理、每次最多 40 张截图。运行日志默认每 24 小时或单文件超过 2MB 自动切割到 `logs/archive/` 并保留最近 14 份，可在日志页手动「立即切割」或下载历史归档。
 - **Agent API（可选，临时高权限 Key）**：在设置页生成 `epk_…` 临时 Key（有效期 1–1440 分钟，默认 60；只存 SHA-256，明文只显示一次，可随时吊销），仅存在有效 Key 时监听 `AGENT_API_HOST:AGENT_API_PORT`（默认 `0.0.0.0:8640`，已避开 32768–60999 临时端口段），吊销最后一个 Key 后立即停止监听；支持读取状态 / 概览 / 运行轨迹与截图 / 日志 / 失败快照 / 脱敏配置 / 通知，以及触发立即领取、测试通知、心跳。管理界面自身仍只走飞牛统一网关 Unix Socket。
 - **多事件通知**：
   - `claim_success`：本轮有新领取成功；
@@ -114,7 +117,7 @@ epic-claimer-fpk/
 
 **安装步骤**
 
-1. 把 `dist/epic-claimer_1.7.0_all.fpk` 拷到 NAS。
+1. 把 `dist/epic-claimer_1.8.0_all.fpk` 拷到 NAS。
 2. fnOS 应用中心 → 手动安装 → 选择该 fpk（从 1.0.0 升级会保留配置与状态；升级向导里会尽量保留原有数据）。
 3. 装完自动启动，桌面会出现 **Epic 免费游戏** 图标（点开即图形界面），并在约 15 秒后进行首次自检：正常会直接领取当前免费游戏；若未登录 / CDP 不通，会按失败原因发 Webhook 通知（未配置 `WEBHOOK_URL` 时只写本地日志）。
 
@@ -146,6 +149,9 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 | `RUN_TIMES` | `09:20,21:20` | 每天定时检查时刻（本地时间，逗号分隔） |
 | `RETRY_COOLDOWN_MIN` | `180` | 有游戏失败 / 未登录时的重试间隔（分钟） |
 | `LIBRARY_CACHE_HOURS` | `6` | Epic 账号库（订单历史）缓存有效小时数；期限内复用 `library.json`，不重复探测；`0` = 每次运行都刷新 |
+| `LOG_ROTATE_HOURS` | `24` | 运行日志定时切割周期（小时，1–168）；到期自动归档到 `logs/archive/claimer-YYYYMMDD-HHMMSS.log` 并开始新文件（单文件超过 2MB 也会立即归档） |
+| `LOG_KEEP_FILES` | `14` | `logs/archive/` 最多保留的归档份数（1–100），超出后清理最旧的 |
+| `JOURNAL_RETENTION_DAYS` | `30` | 每一步截图轨迹按天保留（0–365；`0` 表示不按天清理，仍最多保留最近 30 次） |
 | `NOTIFY_COOLDOWN_HOURS` | `12` | 同一事件 / 失败原因的 Webhook 通知冷却（小时） |
 | `NOTIFY_SUCCESS` | `1` | 领取成功是否发通知（`event=claim_success`） |
 | `NOTIFY_FAILURE` | `1` | 普通领取失败是否发通知（`event=claim_failed`） |
@@ -234,7 +240,8 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 - `journal.json`：运行元信息（开始 / 结束时间、触发方式、是否试运行、状态、错误、摘要）与 `steps[]`（序号、时间、`+t` 秒、动作、消息、`click: {x, y, text}`、页面 URL / 标题、`detail` 摘要、截图文件名、级别 `info/warn/error`）。
 - PNG 截图：关键节点通过 CDP 截图（打开结算页、按钮 disabled / 可用、勾选同意条款、点击下单前后、订单轮询、重新点击下单、失败结果等）；单次最多 40 张，自动保留最近 30 次运行。
 - 常见 `action`：`run_start` 开始运行、`free_games` 获取免费列表、`skip_done` 跳过已完成、`cdp_connected` CDP 已连接、`browser_tab` 创建标签页、`login_check` 检查登录态、`claim_start` 开始领取、`open_checkout` 打开结算页、`toggle_agree` 勾选同意条款、`button_disabled` 下单按钮暂不可用、`button_ready` 下单按钮可点击、`click_order` 点击下单、`click_order_retry` 重新点击下单、`order_poll` 等待订单结果、`result` 最终结果等。
-- 通知页「运行轨迹与截图」：可切换最近 10 次运行，查看每步耗时、点击坐标与目标文案、页面地址、截图缩略图（新标签页看原图）、页面文本摘要，或下载 `journal.json`；存在 `running` 轨迹时每 3 秒自动刷新。
+- 日志页「每一步截图日志」：可切换最近 20 次运行，查看每步耗时、点击坐标与目标文案、页面地址、截图缩略图（新标签页看原图）、页面文本摘要，或下载 `journal.json`；每 2 秒自动刷新（可暂停），自动保留最近 30 次 / 30 天、单次最多 40 张截图。
+- 日志页「纯日志」：最近 300 行实时刷新、向上翻阅不跳回底部、暂停/继续自动刷新、手动「立即切割」、下载当前日志与历史归档；日志默认每 24 小时或 >2MB 切割并保留最近 14 份。
 - 文件位置：`/var/apps/epic-claimer/var/journal/`（与失败快照 `debug/` 并存，不替代 `debug/*-fail.*`）。Agent API 可直接读取：`GET /api/agent/journal/latest`。
 
 ## 历史记录、Epic 赠送清单与游戏库价值
@@ -338,10 +345,12 @@ curl -H "Authorization: Bearer $KEY" -X POST $BASE/api/agent/actions/login-check
 | --- | --- |
 | `epic-claimer.env` | 配置（600 权限） |
 | `state.json` | 每个 offer 的状态、领取历史（最近 300 条）、历史免费场次 `offers_seen`（最近 400 条）、通知记录 `notifications`（最近 60 条，含 `event` / `channel` 统一或特殊）、上次运行摘要、手动触发记录、通知冷却记录、心跳状态 `heartbeat`、下次计划/重试时间戳 |
-| `logs/claimer.log` | 运行日志（>2MB 轮转为 `.1`） |
+| `logs/claimer.log` | 运行日志（单文件 >2MB 或到达 `LOG_ROTATE_HOURS` 自动归档到 `logs/archive/claimer-YYYYMMDD-HHMMSS.log` 并重新开始记录） |
+| `logs/archive/claimer-*.log` | 历史归档日志（保留最近 `LOG_KEEP_FILES` 份，可在日志页下载） |
+| `logs/maintenance.json` | 日志维护元数据（上次/下次切割时间、上次切割原因与归档文件名、轨迹清理记录） |
 | `logs/lifecycle.log` | 安装 / 升级 / 启动 / 停止记录 |
 | `debug/*-fail.txt` / `*-fail.png` | 失败时的页面 URL + 文本快照与页面截图（诊断页面改版用，不含 Cookie；登录丢失为 `*-login.*`、安全验证为 `*-security.*`、异常为 `*-exception.*`；自动保留最新 80 个） |
-| `journal/<run_id>/journal.json` + `*.png` | 每次运行的逐步轨迹（动作、耗时、点击坐标与按钮文案、页面 URL / 文本摘要、截图）；保留最近 30 次、单次最多 40 张截图 |
+| `journal/<run_id>/journal.json` + `*.png` | 每次运行的逐步轨迹（动作、耗时、点击坐标与按钮文案、页面 URL / 文本摘要、截图）；按 `JOURNAL_RETENTION_DAYS`（默认 30 天）与最近 30 次清理、单次最多 40 张截图 |
 | `library.json` | Epic 账号库缓存 v2（订单历史核对结果：`synced_at` / `offers`（每条含 `offer_id` / `namespace` / `title` / `obtained_ts` / `obtained_at`）/ `namespaces` / `titles` / `base_titles` / 条目数、`pages`、`truncated` 是否未读完、来源、最近一次错误、登录状态）；`LIBRARY_CACHE_HOURS` 内复用，减少重复探测；只保存游戏标识、名称与入库时间，不保存完整订单号或支付信息 |
 | `agent_keys.json` | Agent API 临时 Key 记录（只存 `epk_` 前缀、SHA-256 摘要、名称、有效期、吊销 / 最近使用；不存明文；尝试 `chmod 600`） |
 
