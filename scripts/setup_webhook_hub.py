@@ -20,8 +20,9 @@
 
 用法示例（Windows / NAS 均可，python3 标准库）：
   python setup_webhook_hub.py --base-url http://100.100.10.77:8787 --key whk_xxx \\
-      --email-to 1554764876@qq.com --smtp-user zlzzz122@163.com --smtp-pass '<授权码>' \\
-      --special-session epic-claimer-alert --special-pushplus-token '<token>'
+      --notifiers-json notifiers.json --test
+  # 或：--email-to receiver@example.com --smtp-user bot@163.com --smtp-pass '<授权码>'
+  # 可再加 --special-session epic-claimer-alert --special-pushplus-token '<token>'
 """
 
 import argparse

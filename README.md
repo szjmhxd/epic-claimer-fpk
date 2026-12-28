@@ -201,7 +201,7 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 ```json
 {
   "source": "epic-claimer",
-  "app": "epic-claimer/1.2.0",
+  "app": "epic-claimer/1.11.0",
   "event": "claim_failed",
   "level": "error",
   "message": "Epic 免费游戏领取失败：Sea of Stars（未登录 Epic 账号）。时间 2026-12-25 21:20:05，详情见 NAS 日志 /var/apps/epic-claimer/var/logs",
@@ -212,7 +212,7 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 }
 ```
 
-> 详细字段与 Webhook Hub 任务配置见 [docs/webhookhub.md](docs/webhookhub.md)；渠道字段（邮箱 SMTP、PushPlus 等）参考后台 `bettergi` 任务，失联监测参考 `clawhunt_vm` 心跳任务。
+> 详细字段与 Webhook Hub 任务配置见 [docs/webhookhub.md](docs/webhookhub.md)。通知渠道推荐使用 Webhook Hub 的 `mail_gateway`（转发到自建邮件网关，SMTP 凭据不落在 Webhook Hub），也支持邮箱 SMTP、PushPlus 等；失联监测参考 `clawhunt_vm` 心跳任务。
 
 ### 一键创建会话与三条任务
 
@@ -220,15 +220,23 @@ python3 /var/apps/epic-claimer/target/epic-claimer.py --web --web-host 127.0.0.1
 2. 在任意能访问 Webhook Hub（`http://100.100.10.77:8787`）的机器上运行：
 
    ```bash
-   # 统一渠道：邮箱（163 等 SMTP SSL 465），与 bettergi 任务的字段一致
+   # 推荐：Webhook Hub 的 mail_gateway 渠道（由自建邮件网关统一发信）
+   # notifiers.json 内容示例（mgw_ 为邮件网关会话密钥）：
+   # [{"type":"mail_gateway","config":{"api_base":"http://host.docker.internal:18765",
+   #   "api_key":"mgw_xxx","to":"receiver@example.com","subject_prefix":"[Epic 领取] "}}]
    python3 scripts/setup_webhook_hub.py --key whk_xxx \
-       --email-to 1554764876@qq.com --smtp-user zlzzz122@163.com --smtp-pass '<163授权码>' \
+       --notifiers-json notifiers.json --test
+
+   # 备选：邮箱 SMTP SSL 465（与 bettergi 任务字段一致）
+   python3 scripts/setup_webhook_hub.py --key whk_xxx \
+       --email-to receiver@example.com --smtp-user bot@163.com --smtp-pass '<163授权码>' \
        --subject-prefix '[Epic 领取] ' --test
    # 可选：特殊渠道（登录丢失 / 无法访问）单独一个会话 + PushPlus / 另一个邮箱
    #   --special-session epic-claimer-alert --special-pushplus-token <token>
-   #   （或不建特殊会话，直接 --special-email-to ... 把特殊渠道挂在主会话的告警任务上）
-   # 也可以直接传完整 notifiers JSON：--notifiers-json notifiers.json
+   #   （或不建特殊会话，直接 --special-notifiers-json special.json 把特殊渠道挂在主会话的告警任务上）
    ```
+
+   > 临时 `whk_`、接收 URL（含 Token）和邮件网关 `mgw_` 都只用于本次配置；`notifiers.json` 含密钥，注意文件权限，不要提交到仓库。
 
    脚本会：
    - 创建 / 复用会话 `epic-claimer`（`display_fields=event,message`，保留 30 天），打印**一次性的** `WEBHOOK_URL=…`；

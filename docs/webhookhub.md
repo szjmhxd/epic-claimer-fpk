@@ -7,24 +7,25 @@
 | event | `level` | 触发条件 | 可否走特殊渠道 | `message` 开头 |
 | --- | --- | --- | --- | --- |
 | `claim_success` | `info` | 本轮有新领取成功 | 否 | `Epic 免费游戏领取成功：…` |
-| `claim_failed` | `error` | 普通领取失败（找不到按钮 / 验证码 / 下单超时 / 脚本异常等） | 否 | `Epic 免费游戏领取失败：…` |
-| `login_lost` | `error` | 未登录 / 登录态失效 / 被安全验证拦截 | 是（`NOTIFY_SPECIAL_LOGIN_LOST`） | `Epic 登录丢失：…` |
-| `unreachable` | `error` | Epic 免费列表接口失败 / CDP 不可达 | 是（`NOTIFY_SPECIAL_UNREACHABLE`） | `Epic 领取器无法访问：…` |
+| `claim_failed` | `error` / `warn` | 普通领取失败（找不到按钮 / 下单超时 / 脚本异常等）；**未领取到期提醒也复用此事件**（`kind=expiry_reminder`，`level=warn`，消息含「第 X/3 次」） | 否 | `Epic 免费游戏领取失败：…` / `Epic 领取提醒（第 X/3 次）：…` |
+| `login_lost` | `error` | 未登录 / 登录态失效 / 被安全验证拦截（`login_state=security_check`，收到后中断本轮、暂停自动重试，待每日 `DAILY_CHECK_TIME` 再检查是否已领取） | 是（`NOTIFY_SPECIAL_LOGIN_LOST`） | `Epic 登录丢失：…` |
+| `unreachable` | `error` | Epic 免费列表接口失败 / CDP 不可达 / 赠送目录全部镜像同步失败 | 是（`NOTIFY_SPECIAL_UNREACHABLE`） | `Epic 领取器无法访问：…` |
 | `heartbeat` | `info` | 守护进程心跳（默认每 5 分钟评估一次） | 否 | `Epic 领取器心跳：…` |
 | `test` | `info` | 界面 / CLI 测试（`test=true`） | 按测试事件 | `Epic 领取器测试通知（…），不是真实事件` |
 
-公共字段：`source=epic-claimer`、`app=epic-claimer/1.2.0`、`event`、`level`、`message`、`time`、`host`、`test`（仅测试）。各事件附加字段：
+公共字段：`source=epic-claimer`、`app=epic-claimer/1.11.0`、`event`、`level`、`message`、`time`、`host`、`test`（仅测试）。各事件附加字段：
 
 - `claim_success`：`claimed[]`（`offer_id` / `title` / `note`）、`claimed_total`、`already_owned`、`total_failures`、`run_time`；
-- `claim_failed` / `login_lost`：`failures[]`（`offer_id` / `title` / `reason` / `detail`）、`total_failures`、`run_time`、`alert_kind`（如 `login_lost` / `security_check`）；
-- `unreachable`：`alert_kind`（`epic_api` 免费列表接口失败 / `chrome_cdp` 浏览器 CDP 不可达）、`detail`、`failures[]`（若有）。
+- `claim_failed` / `login_lost`：`failures[]`（`offer_id` / `title` / `reason` / `detail`）、`total_failures`、`run_time`、`alert_kind` / `failure_kind`（如 `login_lost` / `security_check` / `verification_required`）；
+- 到期提醒（`claim_failed` + `kind=expiry_reminder`）：`reminder_count`、`reminder_total`、`one_day`（是否仅一天有效期的场次），`cooldown=false`；
+- `unreachable`：`alert_kind`（`epic_api` 免费列表接口失败 / `chrome_cdp` 浏览器 CDP 不可达 / `giveaway_sync` 赠送目录同步失败）、`detail`、`failures[]`（若有）。
 
 ### 示例：登录丢失（`event=login_lost`）
 
 ```json
 {
   "source": "epic-claimer",
-  "app": "epic-claimer/1.2.0",
+  "app": "epic-claimer/1.11.0",
   "event": "login_lost",
   "level": "error",
   "test": false,
@@ -43,7 +44,7 @@
 ```json
 {
   "source": "epic-claimer",
-  "app": "epic-claimer/1.2.0",
+  "app": "epic-claimer/1.11.0",
   "event": "heartbeat",
   "level": "info",
   "test": false,
@@ -60,11 +61,29 @@
 
 ## Webhook Hub 任务配置（`scripts/setup_webhook_hub.py` 自动创建）
 
-脚本基于 `bettergi` 任务的邮箱渠道字段（`to / smtp_host / smtp_port / smtp_user / smtp_password / subject_prefix / smtp_from_name`）与 `clawhunt_vm` 的心跳任务思路（cron 多行 `*/5 * * * *` + `30 8 * * *`，`recent_min`，`notify_when=unmatched`）。
+脚本支持邮箱 SMTP 渠道、PushPlus，以及推荐的 Webhook Hub `mail_gateway` 渠道（由自建邮件网关发信，Webhook Hub 侧只保存邮件网关会话密钥 `mgw_`，不保存邮箱 SMTP 授权码）。任务条件按 `body.event` 用 `field_equals` 路由，不依赖 `message` 关键词；心跳任务沿用 `clawhunt_vm` 的思路（cron 多行 `*/5 * * * *` + `30 8 * * *`，`recent_min`，`notify_when=unmatched`）。
+
+推荐通过 `--notifiers-json` 传入 `mail_gateway` 渠道（`mgw_...` 从邮件网关会话获取；`api_base` 默认用 Webhook Hub 容器内可访问的 `http://host.docker.internal:18765`）：
+
+```json
+[
+  {
+    "type": "mail_gateway",
+    "config": {
+      "api_base": "http://host.docker.internal:18765",
+      "api_key": "mgw_xxx",
+      "to": "receiver@example.com",
+      "subject_prefix": "[Epic 领取] "
+    }
+  }
+]
+```
+
+> `notifiers.json` 含密钥，仅用于本次配置并注意文件权限；不要提交到仓库或发到聊天/日志。Webhook Hub Agent API 对已有渠道密钥只回显 `***`，`PATCH` 更新已有任务时省略 `notifiers` 即保留原渠道。
 
 | 任务 | 会话 | cron | 窗口 | 条件 | notify_when | 通知渠道 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Epic 领取结果通知` | `epic-claimer` | `*/5 * * * *` | `recent_min` 6 | `any`：`field_equals event=claim_success` / `field_equals event=claim_failed` | `matched` | 统一渠道（`--email-to` / `--pushplus-token` / `--notifiers-json`） |
+| `Epic 领取结果通知` | `epic-claimer` | `*/5 * * * *` | `recent_min` 6 | `any`：`field_equals event=claim_success` / `field_equals event=claim_failed`（含 `kind=expiry_reminder` 领取提醒） | `matched` | 统一渠道（`--notifiers-json` / `mail_gateway` / `--email-to` / `--pushplus-token`） |
 | `Epic 登录丢失与无法访问提醒` | `epic-claimer` | `*/5 * * * *` | `recent_min` 6 | `any`：`field_equals event=login_lost` / `field_equals event=unreachable` | `matched` | 统一渠道；若给了特殊渠道但没建特殊会话，则追加到同一任务 |
 | `Epic 登录丢失与无法访问提醒`（特殊会话） | `epic-claimer-alert` | `*/5 * * * *` | `recent_min` 6 | 同上 | `matched` | 特殊渠道（`--special-email-to` / `--special-pushplus-token` / `--special-notifiers-json`） |
 | `Epic 领取器心跳监测` | `epic-claimer` | `*/5 * * * *` 换行 `30 8 * * *` | `recent_min` 10 | `keyword = Epic 领取器心跳` | `unmatched` | 统一渠道（窗口内没收到心跳 → 领取器失联 / Webhook 发送失败） |
@@ -72,16 +91,16 @@
 - `--special-session epic-claimer-alert`：额外创建特殊会话；其接收 URL 写入 `WEBHOOK_SPECIAL_URL`（应用只在 `login_lost` / `unreachable` 且对应 `NOTIFY_SPECIAL_*` 开启时发送）。主会话的告警任务仍走统一渠道 → **统一渠道收所有事件，特殊渠道额外收告警**。
 - 不建特殊会话但给了特殊渠道参数时：特殊 notifiers 追加到主会话「登录丢失与无法访问提醒」任务中（统一 + 特殊一起发）。
 - `body` 中 `event` 用 `field_equals` 路由，不依赖 `message` 关键词；`message` 关键词只用于心跳任务。
-- 新建任务的 email notifier 必须带明文 `smtp_password`（Webhook Hub Agent API 对已有渠道的密码只回显 `***`，且在新建任务时 `***` 不会沿用其他任务的密文）；`--notifiers-json` 可传入已导出的完整 notifiers（含明文密码，请注意文件权限，不要提交到仓库）。
+- 新建任务的 email notifier 必须带明文 `smtp_password`（Webhook Hub Agent API 对已有渠道的密码只回显 `***`，且在新建任务时 `***` 不会沿用其他任务的密文）；`mail_gateway` notifier 同样需要新的明文 `mgw_` 会话密钥。`--notifiers-json` 可传入已导出的完整 notifiers（含密钥，请注意文件权限，不要提交到仓库）。
 
 ### 参数速查
 
 ```bash
 python3 scripts/setup_webhook_hub.py --base-url http://100.100.10.77:8787 --key whk_xxx \
   [--session epic-claimer] [--special-session epic-claimer-alert] \
-  [--email-to a@b.com --smtp-host smtp.163.com --smtp-port 465 --smtp-user x@163.com --smtp-pass '<授权码>' --subject-prefix '[Epic 领取] ' --smtp-from-name 'Webhook Hub'] \
-  [--pushplus-token <token>] [--special-email-to ... --special-smtp-pass ... --special-subject-prefix '[Epic 领取告警] ' --special-pushplus-token ...] \
   [--notifiers-json notifiers.json] [--special-notifiers-json special.json] \
+  [--email-to receiver@example.com --smtp-host smtp.163.com --smtp-port 465 --smtp-user bot@163.com --smtp-pass '<授权码>' --subject-prefix '[Epic 领取] ' --smtp-from-name 'Webhook Hub'] \
+  [--pushplus-token <token>] [--special-pushplus-token <token>] \
   [--event-cron '*/5 * * * *'] [--event-scope-minutes 6] \
   [--heartbeat-cron $'*/5 * * * *\n30 8 * * *'] [--heartbeat-scope-minutes 10] [--heartbeat-keyword 'Epic 领取器心跳'] \
   [--no-event-task] [--no-alert-task] [--no-heartbeat-task] \
